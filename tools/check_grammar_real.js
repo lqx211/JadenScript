@@ -32,6 +32,13 @@ const EXPECT = [
   ['#endif', '#endif', 'keyword.other.directive.jsw'],
   ['#else', '#else', 'keyword.other.directive.jsw'],
   ['#define TRACE', 'TRACE', 'entity.name.tag.jsw'],
+  // `return` takes an operand since custom reporters exist; the operand is an
+  // ordinary expression, and a bare `return;` is still `stop this script`.
+  ['        if (n < 2) { return n; }', 'return', 'keyword.control.jsw'],
+  ['        return fib(n - 1) + fib(n - 2);', 'return', 'keyword.control.jsw'],
+  ['        return fib(n - 1) + fib(n - 2);', 'fib', 'entity.name.function.call.jsw'],
+  ['        return join("a", b);', 'join', 'support.function.builtin.jsw'],
+  ['        return;', 'return', 'keyword.control.jsw'],
   // Not a language operator: the ternary is ``a if c else b``.
   ['x = (a ? b : c);', '?', 'invalid.illegal.no-ternary.jsw'],
   ['#enable_feature<canvas>;', 'canvas', 'entity.name.tag.jsw'],

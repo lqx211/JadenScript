@@ -42,6 +42,9 @@ TURBOWARP_ONLY = frozenset({
     "control_clear_counter",
     "control_get_counter",
     "control_incr_counter",
+    # A custom reporter: the definition's `return` has no vanilla counterpart,
+    # so one of these makes the whole project unloadable on scratch.mit.edu.
+    "procedures_return",
 })
 
 #: Opcodes that are vanilla but are not named in a block file: the VM builds

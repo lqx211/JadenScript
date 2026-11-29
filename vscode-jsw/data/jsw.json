@@ -250,7 +250,7 @@
    "label": "return",
    "kind": "keyword",
    "detail": "keyword",
-   "doc": "Stop this script (Scratch has no return values)."
+   "doc": "Leave the procedure now — `return;` stops the script, and `return <value>;` also hands the value to the caller, which makes the custom block a reporter (TurboWarp only: `E0090` under `vanillaScratch`)."
   },
   {
    "label": "stage",

@@ -101,9 +101,10 @@ class helloworld {
 ```
 
 `public` is a broadcast, so it follows the broadcast rules: no arguments
-(`E0086`) and no return value. A `return` inside any function is still
-unsupported and reports a warning. `void f(a, b)` inherits the parameters as
-My Block arguments, which is what a helper normally wants.
+(`E0086`) and no return value (`W0035`). `void f(a, b)` inherits the parameters
+as My Block arguments, which is what a helper normally wants — and a private
+function can also hand a value back (see
+[Custom reporters](#custom-reporters-turbowarp) below).
 
 #### Calling a function that lives in another class
 
@@ -144,6 +145,45 @@ Rules that fall out of the broadcast:
   variables and broadcasts, but a function's qualified name is only dotted
   when it is *declared* dotted (`public void object.mu()`), which stays
   supported for decompiled projects.
+
+#### Custom reporters (TurboWarp)
+
+Scratch custom blocks are commands — a definition has nothing to hand back — so
+TurboWarp added a `return` block and shapes the *call* as a reporter when its
+mutation says so. JadenScript spells both halves with the `return` it already
+had:
+
+```jsw
+class a {
+    private void fib(n) {
+        if (n < 2) { return n; }             // procedures_return(VALUE)
+        return fib(n - 1) + fib(n - 2);      // recursion works: the value is the call
+    }
+
+    public void greenFlag() {
+        Looks.say(fib(10));                  // a reporter: `procedures_call` with return=1
+        fib(3);                              // a statement: it runs, the value is dropped
+    }
+}
+```
+
+| in the source | compiles to |
+| --- | --- |
+| `return <value>;` | `procedures_return` with the value in `VALUE` |
+| a call used as a value (`fab(fib(3))`) | `procedures_call` + `"return": "1"` |
+| a call as a statement (`fib(3);`) | a plain `procedures_call` |
+| `return;` | `control_stop "this script"` — no value, and it works in either build |
+
+The declaration keeps saying `void`: the language has no return type, and
+"returns something" is exactly "its body reaches a `return` with an operand".
+The compiler works that out per procedure, so `fib` above is a reporter and a
+neighbour that only ever `return;`s is not. A call to a procedure that never
+hands a value back, used in an expression, is `E0051`.
+
+**This is TurboWarp only.** `#enable_feature<vanillaScratch>` turns it into
+`E0090`, because scratch.mit.edu has no `procedures_return` block and would
+refuse the whole project. A `public` function cannot hand a value back at all —
+it runs from its own broadcast hat — and that is `W0035`.
 
 ### Variables
 In JadenScript, variables can also be defined as public,
@@ -433,7 +473,7 @@ Details of the v0.6 work, because each line fixed a real regression:
 | sprite metadata method 1 `class X(x=…, …)` | ✅ | `jswc/parser.py` + `_sprite_metadata` |
 | sprite metadata method 2 `X: x=…, …;` | ✅ last one wins, conflicts warn | `jswc/parser.py` + `_sprite_metadata` |
 | sprite metadata method 3 `// Sprite:` | ✅ gated by `commentMetadata`, can rename the sprite | `_sprite_metadata` |
-| private functions returning a value | ⬜ needs the Custom Reporters extension; `return expr` currently stops the script | roadmap 11.1 |
+| private functions returning a value | ✅ `return <value>;` → `procedures_return`, a reporter call carries `"return": "1"`; TurboWarp only (`E0090`) | `A.returns_value` + `_procedure_call(reporter=…)` |
 
 Notes on the implemented semantics:
 
@@ -1982,6 +2022,10 @@ return: `Thread.stopThisScript` pops the stack back to the `procedures_call`
 and resumes after it, so the caller keeps running. It is the cheap way to leave
 a procedure early — used by `anim3d`'s `frame()` to skip a redraw.
 
+`return <value>;` is a different block: it stops the script *and* hands the
+value to the caller, which is what makes the procedure a reporter. See
+[Custom reporters](#custom-reporters-turbowarp).
+
 ```jsw
 private void frame() { // warp
     if (Tick.tick == lastTick) { return; }   // costs one `stop this script`
@@ -2432,7 +2476,8 @@ comments"), and the editors colour them inside the comment too.
 | other `for` | `control_repeat_until (not c)` + explicit increment |
 | `menu("note", "NOTE", 66)` | a bare dropdown (shadow) block |
 | `switch` | `control_if_else` chain |
-| `return` / `break` | `control_stop "this script"` |
+| `return;` / `break` | `control_stop "this script"` |
+| `return <value>;` | `procedures_return` (TurboWarp only — `E0090` under `vanillaScratch`) |
 | `a if c else b` | `utilities_ternaryOperator` |
 | `**` | `utilities_exponent` |
 | `string(x)` | `operator_join (x, "")` |
@@ -2450,8 +2495,9 @@ comments"), and the editors colour them inside the comment too.
 
 ## 9. Known limits
 
-* Custom blocks cannot return values; a function used as a value is a
-  diagnostic.
+* Custom blocks can return a value only on TurboWarp (`return <value>;`); a
+  contract that has to run on scratch.mit.edu passes values through a variable
+  instead, and using a non-returning procedure as a value is `E0051`.
 * `continue`, breaking out of a nested loop, and exceptions have no Scratch
   equivalent.
 * Arrays/JSON values (`x.get(1).get(2)`) need extension mappings that are not

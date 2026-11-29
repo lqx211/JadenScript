@@ -257,21 +257,11 @@ class Scope:
     booleans: set[str] = field(default_factory=set)
 
 
-def iter_nodes(node):
-    """Yield ``node`` and every AST node below it."""
-    yield node
-    for f in dataclasses.fields(node):
-        value = getattr(node, f.name)
-        if isinstance(value, A.Node):
-            yield from iter_nodes(value)
-        elif isinstance(value, list):
-            for item in value:
-                if isinstance(item, A.Node):
-                    yield from iter_nodes(item)
-                elif isinstance(item, tuple):
-                    for sub in item:
-                        if isinstance(sub, A.Node):
-                            yield from iter_nodes(sub)
+#: ``node`` and every AST node below it. ``A.walk`` is the one implementation:
+#: an ``elif`` arm is a ``(condition, body)`` tuple inside a list, and the copy
+#: that used to live here followed the condition but not the body -- so an
+#: `ask` or a ternary inside an `elif` was never hoisted.
+iter_nodes = A.walk
 
 
 def _mentions_ternary(node: A.Node | None) -> bool:
@@ -1640,7 +1630,11 @@ class Codegen:
         return " ".join([base] + ["%s"] * len(fn.params))
 
     def _warp_flag(self, fn: A.FuncDecl) -> str:
-        annotation = (fn.annotation or "").lower()
+        # A custom block's own label is free text and sits on the same line as
+        # the markers, so a procedure called "non warp trace" was compiled with
+        # warp on (`\bwarp\b` matches inside "non warp") -- and a warp loop
+        # never yields. Drop the label before looking for the words.
+        annotation = _PROCCODE_RE.sub("", fn.annotation or "").lower()
         if _NO_WARP_RE.search(annotation):
             # ``// no-warp`` beats ``--warp``: the command line cannot know
             # which function has to keep its frames.
@@ -1797,6 +1791,14 @@ class Codegen:
             return
 
         self._emit_procedure(fn)
+
+        if fn.visibility == "public" and A.returns_value(fn.body):
+            self.diag(
+                fn,
+                "W0035",
+                f"public function {fn.proccode!r} returns a value, but a public "
+                f"function is a broadcast and has no caller to receive it",
+            )
 
         if fn.visibility == "public" and fn.params and _RECEIVER_AT_RE.search(annotation) is None:
             # A public function is a broadcast, and a broadcast carries no
@@ -2017,10 +2019,16 @@ class Codegen:
         """
         self._ask_vars = {}
         pre: list[Block] = []
+        # Every bare `Sensing.ask(...);` line in the statement, including the
+        # ones inside an `elif` arm or a loop body: those are statements too,
+        # and they already read the answer through `Sensing.answer()`.
+        statements = {
+            id(node.expr) for node in iter_nodes(stmt) if isinstance(node, A.ExprStmt)
+        }
         for node in iter_nodes(stmt):
             if not isinstance(node, A.Call):
                 continue
-            if isinstance(stmt, A.ExprStmt) and stmt.expr is node:
+            if id(node) in statements:
                 continue                      # it is a statement: nothing to hoist
             receiver = node.receiver
             if not isinstance(receiver, A.Name) or node.name != "ask":
@@ -2090,7 +2098,21 @@ class Codegen:
         if isinstance(stmt, A.SwitchStmt):
             return self._emit_switch(stmt)
         if isinstance(stmt, A.ReturnStmt):
-            return [self._stop("this script")]
+            if stmt.value is None:
+                return [self._stop("this script")]
+            if self.vanilla:
+                # Scratch has no block that hands a value back, so the project
+                # could not load there at all -- and silently turning it into
+                # `stop this script` would ship a program that answers "".
+                self.diag(
+                    stmt, "E0090",
+                    "vanillaScratch has no custom reporters: `return <value>` "
+                    "needs TurboWarp (drop the feature, or return nothing)",
+                )
+                return [self._stop("this script")]
+            block = self._new("procedures_return")
+            block.set_input("VALUE", self._as_input(self._eval(stmt.value), O.TEXT))
+            return [block]
         if isinstance(stmt, A.BreakStmt):
             return [self._stop("this script")]
         if isinstance(stmt, A.ContinueStmt):
@@ -3517,7 +3539,20 @@ class Codegen:
                 return Ref(block)
             fn = self.class_funcs.get(self.class_name, {}).get(call.name)
             if fn is not None:
-                self.diag(call, "E0051", "custom blocks cannot return values in Scratch")
+                if A.returns_value(fn.body):
+                    if self.vanilla:
+                        self.diag(
+                            call, "E0090",
+                            "vanillaScratch has no custom reporters: "
+                            f"{fn.proccode!r} returns a value, which needs TurboWarp",
+                        )
+                        return Lit(O.TEXT, "")
+                    return Ref(self._procedure_call(fn, call.args, reporter=True))
+                self.diag(
+                    call, "E0051",
+                    f"{fn.proccode!r} returns no value; add `return <value>` to it, "
+                    "or call it as a statement",
+                )
                 return Lit(O.TEXT, "")
             self.diag(call, "E0036", f"unknown function {call.name!r}")
             return Lit(O.TEXT, "")
@@ -4015,7 +4050,9 @@ class Codegen:
             block.set_input(param, self._as_input(self._eval(arg), prims[param]))
         return block
 
-    def _procedure_call(self, fn: A.FuncDecl, args: list[A.Expr]) -> Block:
+    def _procedure_call(
+        self, fn: A.FuncDecl, args: list[A.Expr], reporter: bool = False
+    ) -> Block:
         block = self._new("procedures_call")
         arg_ids = self._arg_ids(self.class_name, fn)
         block.mutation = {
@@ -4025,6 +4062,11 @@ class Codegen:
             "argumentids": json.dumps(arg_ids, separators=(",", ":")),
             "warp": self._warp_flag(fn),
         }
+        if reporter:
+            # TurboWarp reads this flag on the *call*: the same block is a
+            # reporter in a value slot and a plain stack block otherwise, and
+            # only the reporter form hands the procedure's value back.
+            block.mutation["return"] = "1"
         for arg_id, arg in zip(arg_ids, args):
             block.set_input(arg_id, self._as_input(self._eval(arg), O.TEXT))
         return block

@@ -408,6 +408,13 @@ first-allocation-wins initial state, undefined-variable errors
 (`--allow-undefined` for legacy files), `.jsv`/`.jsa`/`.jsl` variable imports,
 three sprite-metadata syntaxes, and `public init { … }`.
 
+`return <value>;` inside a private function makes it a **custom reporter**
+(TurboWarp's `procedures_return`): a call used as a value carries
+`"return": "1"`, a call used as a statement stays a plain command, and
+`#enable_feature<vanillaScratch>` refuses the lot with `E0090` because
+scratch.mit.edu has no such block. `return;` is still `stop this script`, which
+works in either build.
+
 Two publishing helpers ship with the compiler:
 
 * `#enable_feature<hideObjectNames>;` (or `--enable hideObjectNames`) rewrites

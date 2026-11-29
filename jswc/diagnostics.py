@@ -172,7 +172,9 @@ MESSAGES: tuple[Message, ...] = (
     Message("E0050", "error", "does not take a block body",
             "Only custom blocks may own ``{ ... }``; drop the braces."),
     Message("E0051", "error", "custom block returns a value",
-            "Scratch procedures cannot report; set a variable instead."),
+            "The call is used as a value, but the procedure it names reaches no "
+            "``return <value>;``, so there is nothing to hand back. Add one (a "
+            "TurboWarp reporter), or call it as a statement."),
     Message("E0052", "error", "initial value is not a literal",
             "A declaration's value must be a constant; assign it later instead."),
     Message("E0053", "error", "unsupported construct",
@@ -432,11 +434,22 @@ MESSAGES: tuple[Message, ...] = (
             "are ``\"ArrowUp\"`` and friends. An unknown name compiles to a "
             "block that can never fire."),
 
+    Message("W0035", "warning", "a public function cannot hand its value back",
+            "``public void f()`` is a broadcast: it runs from its own hat, so the "
+            "value ``return`` computes has no caller to reach. Declare it without "
+            "``public`` to use it as a reporter."),
+
     Message("E0089", "error", "not a project this build can read",
             "An ``.sb3`` is a zip whose ``project.json`` is at the top; a folder "
             "zipped from outside gives ``folder/project.json`` and a renamed "
             "archive may not be a zip at all. The message names the first entry "
             "that was found instead."),
+
+    Message("E0090", "error", "a custom reporter needs TurboWarp",
+            "Scratch's custom blocks are commands: a definition has no value to "
+            "hand back, so ``return <value>;`` (and the ``return`` block it "
+            "compiles to) does not exist there. Either build for TurboWarp, or "
+            "return nothing and let the procedure write to a variable."),
 
     Message("E9999", "error", "unclassified",
             "No catalogue entry matched; please report the message verbatim."),
@@ -494,7 +507,9 @@ LEGACY: tuple[tuple[str, str], ...] = (
     (r"needs a list name", "E0047"),
     (r"needs a message name", "E0048"),
     (r"takes a block opcode|needs an opcode", "E0049"),
-    (r"cannot return values", "E0051"),
+    (r"cannot hand its value back", "W0035"),
+    (r"no custom reporters|returns a value, which needs TurboWarp", "E0090"),
+    (r"cannot return values|returns no value", "E0051"),
     (r"has no initial value|is not a literal", "E0052"),
     # Assets.
     (r"not found|cannot import|unsupported asset type", "E0058"),

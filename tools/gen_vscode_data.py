@@ -93,7 +93,10 @@ KEYWORD_DOCS = {
     "default": "The fallback branch of a `switch`.",
     "break": "Leave the innermost loop or switch.",
     "continue": "Skip to the next iteration.",
-    "return": "Stop this script (Scratch has no return values).",
+    "return": "Leave the procedure now — `return;` stops the script, and "
+              "`return <value>;` also hands the value to the caller, which makes "
+              "the custom block a reporter (TurboWarp only: `E0090` under "
+              "`vanillaScratch`).",
     "call": "Fire-and-forget broadcast instead of a blocking call.",
     "import": "Pull a list (.jsa) / variable (.jsv) in from a side file.",
     "include": "Splice another source file in: `include \"display.jsw\"` — one "

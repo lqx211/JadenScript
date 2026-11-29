@@ -383,3 +383,18 @@ class Program(Node):
     monitors: list[str] = field(default_factory=list)      # ``// monitor`` comments
     notes: list[str] = field(default_factory=list)         # ``// comment`` workspace notes
     stage: StageDecl | None = None
+
+
+def returns_value(body: list[Stmt] | None) -> bool:
+    """True when ``body`` contains ``return <value>;`` — a TurboWarp reporter.
+
+    The declaration itself is still ``void``: the language has no return type,
+    and a procedure that hands a value back is exactly the one whose body
+    reaches a ``return`` with an operand. `return;` on its own is ``stop this
+    script`` and keeps working in either build, so it does not count.
+    """
+    return any(
+        isinstance(node, ReturnStmt) and node.value is not None
+        for stmt in (body or [])
+        for node in walk(stmt)
+    )

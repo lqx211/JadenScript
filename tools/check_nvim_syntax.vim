@@ -49,6 +49,8 @@ let s:lines = [
       \ '        loose { Looks.show(); } // hook: when [timer] > 2',
       \ '        // proccode draw %s at 1,2',
       \ 'metadata watch Stage.sensing_timer id="x" mode=default at 0,0 0x0 hidden;',
+      \ '        return fib(n - 1) + fib(n - 2);',
+      \ '        return;',
       \ ]
 
 " (line, snippet, expected group)
@@ -119,6 +121,9 @@ let s:expect = [
       \ [32, '%s', 'jswProccodeHole'],
       \ [33, 'id=', 'jswTargetKey'],
       \ [33, 'mode=', 'jswTargetKey'],
+      \ [34, 'return', 'jswStatement'],
+      \ [34, 'fib', 'jswFunctionCall'],
+      \ [35, 'return', 'jswStatement'],
       \ ]
 
 call setline(1, s:lines)

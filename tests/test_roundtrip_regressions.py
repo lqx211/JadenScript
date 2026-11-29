@@ -42,6 +42,14 @@ def rebuild(source: str) -> dict:
     return again
 
 
+def diagnostics_for(source: str, **kwargs) -> list[str]:
+    kwargs.setdefault("features", {"commentMetadata"})
+    kwargs.setdefault("allow_undefined", True)
+    gen = Codegen(Parser(tokenize(source)).parse(), **kwargs)
+    gen.compile()
+    return gen.diagnostics
+
+
 def any_warnings(source: str) -> list[str]:
     """Diagnostics that mention ``any`` (the compiler records them itself)."""
     gen = Codegen(Parser(tokenize(source)).parse(), features={"commentMetadata"}, allow_undefined=True)
@@ -1606,6 +1614,126 @@ class ParameterisedReceiverTests(unittest.TestCase):
         _, again = compile_source(text)
         self.assertIn("event_whenbroadcastreceived", opcodes(again, "a"))
         self.assertIn("procedures_definition", opcodes(again, "a"))
+
+
+class CustomReporterTests(unittest.TestCase):
+    """``return <value>;`` -- TurboWarp's custom reporters.
+
+    Scratch has no block that hands a value back, so a definition that returns
+    one is a TurboWarp-only construct: the call carries ``mutation.return`` and
+    the body ends in ``procedures_return``. Getting either half wrong makes the
+    call answer "" (or makes the block a command again), which is silent.
+    """
+
+    FIB = """
+        class a {
+            private void fib(n) {
+                if (n < 2) { return n; }
+                return fib(n - 1) + fib(n - 2);
+            }
+            public void f() { Looks.say(fib(10)); }
+        }
+    """
+
+    def test_a_value_return_emits_the_return_block(self):
+        _, data = compile_source(self.FIB)
+        ops = opcodes(data, "a")
+        self.assertIn("procedures_return", ops)
+        returned = [b for b in data["targets"][1]["blocks"].values()
+                    if isinstance(b, dict) and b["opcode"] == "procedures_return"]
+        self.assertEqual(len(returned), 2)
+
+    def test_a_call_in_a_value_slot_is_a_reporter(self):
+        _, data = compile_source(self.FIB)
+        calls = [b for b in data["targets"][1]["blocks"].values()
+                 if isinstance(b, dict) and b["opcode"] == "procedures_call"]
+        self.assertTrue(calls)
+        reporters = [c for c in calls if (c.get("mutation") or {}).get("return")]
+        self.assertEqual(len(reporters), 3, "two recursive calls and the say() one")
+
+    def test_a_call_as_a_statement_stays_a_command(self):
+        source = """
+            class a {
+                private void f() { return 1; }
+                public void g() { f(); call f(); Looks.say(f()); }
+            }
+        """
+        _, data = compile_source(source)
+        # `g` is public, so its hat carries a `procedures_call` of its own;
+        # only the calls to `f` are under test here.
+        calls = [b for b in data["targets"][1]["blocks"].values()
+                 if isinstance(b, dict) and b["opcode"] == "procedures_call"
+                 and (b.get("mutation") or {}).get("proccode") == "f"]
+        forms = sorted(bool((c.get("mutation") or {}).get("return")) for c in calls)
+        self.assertEqual(forms, [False, False, True])
+
+    def test_returning_nothing_is_still_stop_this_script(self):
+        source = "class a { private void f() { return; } public void g() { f(); } }"
+        _, data = compile_source(source)
+        ops = opcodes(data, "a")
+        self.assertIn("control_stop", ops)
+        self.assertNotIn("procedures_return", ops)
+
+    def test_vanilla_scratch_refuses_a_custom_reporter(self):
+        # scratch.mit.edu has no `procedures_return`: the project would not
+        # load, so the build says so instead of shipping it.
+        source = self.FIB.replace(
+            "class a {", "#enable_feature<vanillaScratch>;\n\nclass a {"
+        )
+        found = diagnostics_for(source, features={"commentMetadata", "vanillaScratch"})
+        self.assertTrue(any("E0090" in d for d in found), found)
+
+    def test_a_public_function_cannot_hand_a_value_back(self):
+        source = "class a { public void f() { return 1; } }"
+        found = diagnostics_for(source)
+        self.assertTrue(any("W0035" in d for d in found), found)
+
+    def test_a_value_from_a_procedure_that_returns_nothing_is_refused(self):
+        source = "class a { private void f() { Looks.say(1); } public void g() { Looks.say(f()); } }"
+        found = diagnostics_for(source)
+        self.assertTrue(any("E0051" in d for d in found), found)
+
+    def test_a_reporter_round_trips(self):
+        _, data = compile_source(self.FIB)
+        text, _ = decompile(data)
+        self.assertIn("return fib(n - 1) + fib(n - 2);", text)
+        self.assertIn("Looks.say(fib(10));", text)
+        _, again = compile_source(text)
+        before = {b["opcode"] for b in data["targets"][1]["blocks"].values()
+                  if isinstance(b, dict)}
+        after = {b["opcode"] for b in again["targets"][1]["blocks"].values()
+                 if isinstance(b, dict)}
+        self.assertEqual(before, after)
+
+    def test_the_decompiler_keeps_the_call_shape(self):
+        _, data = compile_source(self.FIB)
+        text, _ = decompile(data)
+        self.assertNotIn("unsupported block", text)
+        self.assertNotIn("dropped:", text)
+
+    def test_a_proccode_that_says_warp_is_not_warp(self):
+        # The label sits on the same `//` line as the markers, so a procedure
+        # called "non warp trace" used to compile with warp on -- and a warp
+        # loop never yields.
+        source = """
+            class a {
+                private void t(x) { // proccode non warp trace %s
+                    Looks.say(x);
+                }
+                private void w(x) { // proccode draw %s // warp
+                    Looks.say(x);
+                }
+                public void g() { t(1); w(2); }
+            }
+        """
+        _, data = compile_source(source)
+        flags = {b["mutation"]["proccode"]: b["mutation"]["warp"]
+                 for b in data["targets"][1]["blocks"].values()
+                 if isinstance(b, dict) and b["opcode"] == "procedures_prototype"}
+        self.assertEqual(
+            flags,
+            {"non warp trace %s": "false", "draw %s": "true", "g": "false"},
+        )
 
 
 class MotionStyleTests(unittest.TestCase):

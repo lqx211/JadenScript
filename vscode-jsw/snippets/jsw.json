@@ -145,6 +145,14 @@
       "}"
     ]
   },
+  "Return a value": {
+    "scope": "jsw",
+    "prefix": "ret",
+    "description": "End the procedure and hand the value back — a custom reporter. TurboWarp only: `vanillaScratch` refuses it with E0090.",
+    "body": [
+      "return ${1:value};"
+    ]
+  },
   "Sprite class": {
     "scope": "jsw",
     "prefix": "class",
@@ -153,6 +161,14 @@
       "class ${1:player} { // Sprite: ${1:player} (${2:0},${3:0}) size=100 direction=90 show=${4:1}",
       "\t${0}",
       "}"
+    ]
+  },
+  "Stop this procedure": {
+    "scope": "jsw",
+    "prefix": "return",
+    "description": "Leave the procedure early; lowers to `stop this script`.",
+    "body": [
+      "return;"
     ]
   },
   "Switch": {

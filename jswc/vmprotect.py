@@ -494,6 +494,14 @@ class _Compiler:
             return
         if self.extension_reporter(block):
             return
+        if opcode == "procedures_call":
+            # A reporter call runs the callee as its own interpreter frame and
+            # waits for the value; the VM has no opcode for that, so the script
+            # stays native (W0031). Say which shape it was: a plain command call
+            # *is* supported here, and the bare opcode name would read as if it
+            # were not.
+            if (block.get("mutation") or {}).get("return"):
+                raise Unsupported("procedures_call (a custom reporter)")
         raise Unsupported(opcode)
 
     def native_property(self, block: dict) -> bool:

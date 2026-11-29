@@ -96,7 +96,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo
 | 11.3 | Sprite metadata methods 1, 2, 3 | precedence + conflict warnings + rename | ✅ |
 | 11.4 | `public init { … }` | green-flag script | ✅ |
 | 11.5 | Temp variables (`useTempVariables`) | `_x` → `lmsTempVars2` only when the feature is on | ✅ |
-| 11.6 | Custom Reporters for `return expr` from private functions | needs `lmsCustomReporters` opcodes | ⬜ |
+| 11.6 | Custom Reporters for `return expr` from private functions | `procedures_return` + `"return": "1"` on the call — no extension needed, TurboWarp has the block built in. `vanillaScratch` refuses it (`E0090`) | ✅ |
 | 11.7 | Temp variables freed on **custom block return** | TurboWarp threads end with the script, not the block; needs a generated save/restore frame | ⬜ |
 | 11.8 | Type-checked metadata (``class X(show=1)``) and unknown keys | `E0078` unknown key, `E0079` wrong value; an invalid value is not applied | ✅ |
 

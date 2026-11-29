@@ -1177,6 +1177,10 @@ class Decompiler:
 
     def _is_reporter_block(self, block: dict) -> bool:
         opcode = block["opcode"]
+        if opcode == "procedures_call":
+            # TurboWarp marks a call as a reporter on the call itself, so a
+            # loose one has to be written as a value rather than as a statement.
+            return bool((block.get("mutation") or {}).get("return"))
         if opcode in _BINARY_OPS or opcode in _PROPERTY_GET:
             return True
         if opcode in _REPORTER_BY_OPCODE or opcode in _COMMAND_BY_OPCODE:
@@ -1250,6 +1254,11 @@ class Decompiler:
                 return [f"{pad}Control.stopOtherScripts();"]
             self.note("W0008", f"unsupported control_stop option {option!r}")
             return [f"{pad}// unsupported stop: {option}"]
+        if opcode == "procedures_return":
+            # TurboWarp's custom reporter: the value is the whole statement, and
+            # an empty slot means the procedure answers "" (the compiler writes
+            # `return "";` back, which is the same block).
+            return [f"{pad}return {self._value(blocks, block, 'VALUE')};"]
         if opcode == "procedures_call":
             console = self._console_name_of(block)
             if console is not None:

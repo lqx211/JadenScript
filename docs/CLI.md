@@ -667,6 +667,8 @@ jswc build src/main.jsw -o build/main.sb3 --explain
 | `E0073` | error | metadata needs a literal value |
 | `E0074` | error | temp loop variable already live |
 | `E0076` | error | wrong number of arguments |
+| `E0089` | error | not a project this build can read |
+| `E0090` | error | a custom reporter needs TurboWarp |
 | `W0001` | warning | ignored an extra token |
 | `W0002` | warning | auto-closed bracket |
 | `W0004` | warning | computed at runtime |
@@ -691,6 +693,7 @@ jswc build src/main.jsw -o build/main.sb3 --explain
 | `W0023` | warning | broadcast name built at runtime |
 | `W0024` | warning | clone abandoned by stopThisScript |
 | `W0025` | warning | 'break' inside a loop |
+| `W0035` | warning | a public function cannot hand its value back |
 
 ### Information
 

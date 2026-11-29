@@ -356,6 +356,23 @@ class ProtectedBuildTests(unittest.TestCase):
             codegen.diagnostics,
         )
 
+    def test_a_custom_reporter_keeps_its_script_native(self):
+        # A reporter call runs the callee in its own frame and *waits* for the
+        # value; the interpreter has no opcode for that, so the script is left
+        # native and the diagnostic names the shape.
+        codegen, project = compile_source(
+            "class a {\n"
+            "    private void fib(n) { if (n < 2) { return n; } return fib(n - 1); }\n"
+            "    public void greenFlag() { Looks.say(fib(10)); }\n"
+            "}\n",
+            features={"commentMetadata", "vmProtect"},
+        )
+        self.assertTrue(
+            any("W0031" in line and "custom reporter" in line
+                for line in codegen.diagnostics),
+            codegen.diagnostics,
+        )
+
     def test_numeric_literals_keep_scratch_types(self):
         _, project = compile_source(
             'public a = 0;\npublic b = 0;\npublic c = 0;\n'

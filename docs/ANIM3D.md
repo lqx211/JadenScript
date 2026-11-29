@@ -205,8 +205,10 @@ camera never snaps back between shots.
 
 ## Easing
 
-Scratch custom blocks cannot return a value (`E0051`), so every easing writes
-the shared `D3.ease` slot. Read it immediately after the call.
+`anim3d` predates custom reporters and keeps working on scratch.mit.edu, so
+every easing writes the shared `D3.ease` slot instead of returning
+(`return <value>;` needs TurboWarp — see "Custom reporters" in syntax.md).
+Read the slot immediately after the call.
 
 | id | name | id | name |
 | --- | --- | --- | --- |
