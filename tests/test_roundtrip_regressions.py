@@ -1688,10 +1688,18 @@ class CustomReporterTests(unittest.TestCase):
         found = diagnostics_for(source)
         self.assertTrue(any("W0035" in d for d in found), found)
 
-    def test_a_value_from_a_procedure_that_returns_nothing_is_refused(self):
+    def test_a_value_from_a_procedure_that_returns_nothing_warns(self):
+        # TurboWarp answers "" there, so it is legal -- and usually a return the
+        # author meant to write.
         source = "class a { private void f() { Looks.say(1); } public void g() { Looks.say(f()); } }"
         found = diagnostics_for(source)
-        self.assertTrue(any("E0051" in d for d in found), found)
+        self.assertTrue(any("W0036" in d for d in found), found)
+        # The call is still a reporter: dropping it would run `f` and say "".
+        _, data = compile_source(source)
+        calls = [b for b in data["targets"][1]["blocks"].values()
+                 if isinstance(b, dict) and b["opcode"] == "procedures_call"
+                 and (b.get("mutation") or {}).get("proccode") == "f"]
+        self.assertTrue(all((c.get("mutation") or {}).get("return") for c in calls))
 
     def test_a_reporter_round_trips(self):
         _, data = compile_source(self.FIB)

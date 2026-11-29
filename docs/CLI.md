@@ -642,7 +642,7 @@ jswc build src/main.jsw -o build/main.sb3 --explain
 | `E0048` | error | expected a message name |
 | `E0049` | error | expected a block opcode |
 | `E0050` | error | does not take a block body |
-| `E0051` | error | custom block returns a value |
+| `E0051` | error | custom block returns a value (retired — see `W0036` / `E0090`) |
 | `E0052` | error | initial value is not a literal |
 | `E0053` | error | unsupported construct |
 | `E0054` | error | unsupported syntax |
@@ -694,6 +694,7 @@ jswc build src/main.jsw -o build/main.sb3 --explain
 | `W0024` | warning | clone abandoned by stopThisScript |
 | `W0025` | warning | 'break' inside a loop |
 | `W0035` | warning | a public function cannot hand its value back |
+| `W0036` | warning | a reporter call to a procedure that returns nothing |
 
 ### Information
 

@@ -3539,21 +3539,23 @@ class Codegen:
                 return Ref(block)
             fn = self.class_funcs.get(self.class_name, {}).get(call.name)
             if fn is not None:
-                if A.returns_value(fn.body):
-                    if self.vanilla:
-                        self.diag(
-                            call, "E0090",
-                            "vanillaScratch has no custom reporters: "
-                            f"{fn.proccode!r} returns a value, which needs TurboWarp",
-                        )
-                        return Lit(O.TEXT, "")
-                    return Ref(self._procedure_call(fn, call.args, reporter=True))
-                self.diag(
-                    call, "E0051",
-                    f"{fn.proccode!r} returns no value; add `return <value>` to it, "
-                    "or call it as a statement",
-                )
-                return Lit(O.TEXT, "")
+                if self.vanilla:
+                    self.diag(
+                        call, "E0090",
+                        "vanillaScratch has no custom reporters: "
+                        f"{fn.proccode!r} is used as a value, which needs TurboWarp",
+                    )
+                    return Lit(O.TEXT, "")
+                if not A.returns_value(fn.body):
+                    # Legal -- TurboWarp answers "" for a reporter call whose
+                    # procedure never returns -- but silent, and usually a
+                    # return the author meant to write.
+                    self.diag(
+                        call, "W0036",
+                        f"{fn.proccode!r} has no `return <value>` in its body, so "
+                        f"this call always answers \"\"",
+                    )
+                return Ref(self._procedure_call(fn, call.args, reporter=True))
             self.diag(call, "E0036", f"unknown function {call.name!r}")
             return Lit(O.TEXT, "")
 

@@ -177,8 +177,9 @@ class a {
 The declaration keeps saying `void`: the language has no return type, and
 "returns something" is exactly "its body reaches a `return` with an operand".
 The compiler works that out per procedure, so `fib` above is a reporter and a
-neighbour that only ever `return;`s is not. A call to a procedure that never
-hands a value back, used in an expression, is `E0051`.
+neighbour that only ever `return;`s is not — TurboWarp answers `""` for a
+reporter call whose procedure never returns, which compiles but is `W0036`,
+because an empty answer is usually a return that was meant to be written.
 
 **This is TurboWarp only.** `#enable_feature<vanillaScratch>` turns it into
 `E0090`, because scratch.mit.edu has no `procedures_return` block and would
@@ -2497,7 +2498,8 @@ comments"), and the editors colour them inside the comment too.
 
 * Custom blocks can return a value only on TurboWarp (`return <value>;`); a
   contract that has to run on scratch.mit.edu passes values through a variable
-  instead, and using a non-returning procedure as a value is `E0051`.
+  instead. A reporter call to a procedure that never returns compiles (it
+  answers `""`) and is `W0036`.
 * `continue`, breaking out of a nested loop, and exceptions have no Scratch
   equivalent.
 * Arrays/JSON values (`x.get(1).get(2)`) need extension mappings that are not

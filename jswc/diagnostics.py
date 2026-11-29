@@ -171,10 +171,13 @@ MESSAGES: tuple[Message, ...] = (
             "``block()`` and ``menu()`` take the opcode as a quoted string."),
     Message("E0050", "error", "does not take a block body",
             "Only custom blocks may own ``{ ... }``; drop the braces."),
+    # Retired: a reporter call to a procedure without a `return` is legal on
+    # TurboWarp (it answers "") and is a W0036 now. The entry stays so an old
+    # message that quotes the code still resolves.
     Message("E0051", "error", "custom block returns a value",
-            "The call is used as a value, but the procedure it names reaches no "
-            "``return <value>;``, so there is nothing to hand back. Add one (a "
-            "TurboWarp reporter), or call it as a statement."),
+            "The call is used as a value but the procedure has no "
+            "``return <value>;``; TurboWarp answers ``\"\"`` there (`W0036`), and "
+            "a build for scratch.mit.edu cannot do it at all (`E0090`)."),
     Message("E0052", "error", "initial value is not a literal",
             "A declaration's value must be a constant; assign it later instead."),
     Message("E0053", "error", "unsupported construct",
@@ -439,6 +442,11 @@ MESSAGES: tuple[Message, ...] = (
             "value ``return`` computes has no caller to reach. Declare it without "
             "``public`` to use it as a reporter."),
 
+    Message("W0036", "warning", "a reporter call to a procedure that returns nothing",
+            "TurboWarp answers ``\"\"`` for a reporter call whose procedure never "
+            "reaches ``return <value>;``, so the value is always empty. Add the "
+            "return, or call it as a statement."),
+
     Message("E0089", "error", "not a project this build can read",
             "An ``.sb3`` is a zip whose ``project.json`` is at the top; a folder "
             "zipped from outside gives ``folder/project.json`` and a renamed "
@@ -508,6 +516,7 @@ LEGACY: tuple[tuple[str, str], ...] = (
     (r"needs a message name", "E0048"),
     (r"takes a block opcode|needs an opcode", "E0049"),
     (r"cannot hand its value back", "W0035"),
+    (r"always answers", "W0036"),
     (r"no custom reporters|returns a value, which needs TurboWarp", "E0090"),
     (r"cannot return values|returns no value", "E0051"),
     (r"has no initial value|is not a literal", "E0052"),
