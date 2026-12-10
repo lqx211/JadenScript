@@ -26,7 +26,7 @@ class credit {
     public void greenFlag() {
         while (1) {
             Control.wait(0);
-            if (Home.open == 1 || Set.open == 1 || Daw.on == 1 || Screen.w < 1) {
+            if (Home.open == 1 || Set.open == 1 || Daw.on == 1 || Screen.w < 1 || Load.resources < 2) {
                 Looks.hide();
             } else {
                 // The left edge, eight pixels in from the stage's own: the

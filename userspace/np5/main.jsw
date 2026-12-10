@@ -923,6 +923,24 @@ public Load.pendK = 64;            // slots per key: a black MIDI retriggers one
 public Load.trackN = [];           // tracks -> note count
 public Load.trackPri = [];         // tracks -> 1 when it is a line
 
+// ---- lazy resource load ----
+// The debug build keeps the plain `.jsa` imports and every script below sees
+// `resLazy` 0, so the resource sprite returns at once and nothing changes.
+// The release source has no imports: `resLazy` is 1, the reader walks the
+// chunk costumes, and only then does the menu or the picture appear.
+public Load.resLazy = 0;
+public Load.resLoaded = 0;          // survives a green flag; a reload starts 0
+public Load.resources = 0;          // 1 read, 2 screen cleared
+public Load.resRead = 0;            // bytes read, for the progress line
+public Load.pos = 0;                // bit offset in the current chunk
+public Load.chunk = 1;
+public Load.chunkShown = 0;
+public Load.screen = 0;             // 1 when the stage can hold the pen screen
+public Load.line1 = "Unpacking resources";
+public Load.line2 = "";
+// monitor Stage.Load.line1 large at 10,10 460x40 hidden
+// monitor Stage.Load.line2 large at 10,55 460x70 hidden
+
 // The printable ASCII set, in code order, so a text byte can become a glyph:
 // cell `code - 31` is that character. A list rather than a string because
 // `letter of` cannot be called on a literal -- and one cell per character is
@@ -969,6 +987,7 @@ include "song/song.jsw"
 // then the loader (both are the ones that must keep time), and the picture last.
 include "core.jsw"
 include "loader.jsw"
+include "resources.jsw"
 include "piano.jsw"
 include "credit.jsw"
 include "playhead.jsw"

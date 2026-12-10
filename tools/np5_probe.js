@@ -233,15 +233,20 @@ function main () {
     const scanDoneAt = process.argv.indexOf("--scan-done");
     const scanDoneVar = scanDoneAt > 0 ? process.argv[scanDoneAt + 1] : "Load.line1";
     const scanTrace = process.argv.includes("--scan-trace");
+    const scanManifestAt = process.argv.indexOf("--scan-manifest");
+    const scanManifest = scanManifestAt > 0
+        ? JSON.parse(fs.readFileSync(process.argv[scanManifestAt + 1], "utf8")) : null;
+    const scanResource = process.argv.includes("--scan-resource");
     let scanCalls = 0;
     const scanDoneValue = process.argv.includes("--scan-done-value")
         ? process.argv[process.argv.indexOf("--scan-done-value") + 1]
         : "Done";
     const SCAN_W = 480;
     const SCAN_H = 360;
-    const SCAN_COLS = 478;
-    const SCAN_ROWS = 358;
-    const SCAN_CAP = (SCAN_COLS * SCAN_ROWS) >> 3;
+    const SCAN_COLS = scanManifest ? scanManifest.cols : 478;
+    const SCAN_ROWS = scanManifest ? scanManifest.rows : 358;
+    const SCAN_CAP = scanManifest ? scanManifest.capacity : ((SCAN_COLS * SCAN_ROWS) >> 3);
+    const SCAN_TOP = scanManifest ? scanManifest.band : 1;
 
     const vm = new VirtualMachine();
     vm.runtime.currentStepTime = 1000 / fps;
@@ -619,14 +624,14 @@ function main () {
             if (scanTrace && scanCalls < 40) {
                 scanCalls += 1;
                 const c0 = Math.round(target.x + SCAN_W / 2) - 2;
-                const r0 = Math.round(SCAN_H / 2 - target.y) - 2;
+                const r0 = Math.round(179 - target.y) - SCAN_TOP;
                 const p0 = r0 * SCAN_COLS + c0;
                 const b0 = p0 >= 0 && p0 < SCAN_CAP * 8
                     ? ((scanData[p0 >> 3] >> (7 - (p0 & 7))) & 1) : -1;
                 console.error("scan", target.x, target.y, c0, r0, b0);
             }
             const col = Math.round(target.x + SCAN_W / 2) - 2;
-            const row = Math.round(SCAN_H / 2 - target.y) - 2;
+            const row = Math.round(179 - target.y) - SCAN_TOP;
             if (col < 0 || col >= SCAN_COLS || row < 0 || row >= SCAN_ROWS) return false;
             const chunk = Math.max(1, Number(stageValue(scanChunkVar) || 1));
             const pixel = row * SCAN_COLS + col;
@@ -1231,7 +1236,53 @@ function main () {
             settings: runs.map((run) => run.settings),
             hud: runs.map((run) => run.hud)
         };
-        if (scanMid) {
+        if (scanMid && scanResource && scanManifest) {
+            // The loader's output is the lists, not a hex string. Decode the
+            // same stream the stub answers `touching color?` from and compare
+            // every list cell; the manifest carries the plan the JSW used.
+            const lists = [];
+            let allMatch = true;
+            for (const table of scanManifest.tables) {
+                const want = [];
+                let off = table.offset;
+                for (let i = 0; i < table.count; i += 1) {
+                    if (table.kind === 0) {
+                        let v = 0;
+                        for (let k = 0; k < table.width; k += 1) v = v * 256 + scanData[off++];
+                        if (table.signed) {
+                            const lim = 2 ** (8 * table.width - 1);
+                            if (v >= lim) v -= 2 ** (8 * table.width);
+                        }
+                        if (table.scale !== 1) v /= table.scale;
+                        want.push(v);
+                    } else {
+                        const n = scanData[off] * 256 + scanData[off + 1];
+                        off += 2;
+                        let text = "";
+                        for (let k = 0; k < n; k += 1) text += String.fromCharCode(scanData[off++]);
+                        want.push(text);
+                    }
+                }
+                const got = stageValue(table.list);
+                const ok = Array.isArray(got) && got.length === want.length
+                    && want.every((v, i) => (typeof v === "string"
+                        ? String(got[i]) === v : Number(got[i]) === v));
+                if (!ok) allMatch = false;
+                lists.push({ list: table.list, count: Array.isArray(got) ? got.length : -1,
+                             want: want.length, match: ok });
+            }
+            result.scan = {
+                file: path.basename(scanMid),
+                bytes: scanData.length,
+                chunks: Math.ceil(scanData.length / SCAN_CAP),
+                match: allMatch,
+                lists,
+                done: String(stageValue(scanDoneVar) || ""),
+                chunk: Number(stageValue(scanChunkVar) || 0),
+                read: Number(stageValue("Load.resRead") || 0)
+            };
+            if (!allMatch) process.exitCode = 1;
+        } else if (scanMid) {
             const got = String(stageValue("Load.hex") || "");
             const want = scanData.toString("hex");
             result.scan = {

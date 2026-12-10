@@ -14,10 +14,12 @@ Layout, and it is deliberately the dumbest one:
     `#000000`, a clear bit is `#ffffff`. 480 x 360 is 172,800 pixels, which is
     21,600 bytes a costume -- 43,200 nibbles, 86,400 half-bytes of hex.
 
-The PNG itself is 8-bit greyscale, not 1-bit: Scratch resizes every bitmap
-costume to resolution 2 on load, and its resize path turns a sub-byte image
-into noise in the renderer. One byte a pixel still compresses: a MIDI's bits
-are random enough to cost about 8 kB, and a sparse picture far less.
+The PNG itself is 8-bit RGBA, not 1-bit: Scratch resizes every bitmap costume
+to resolution 2 on load, and its resize path turns a sub-byte image into noise
+in the renderer. One byte a pixel still compresses: a MIDI's bits are random
+enough to cost about 8 kB, and a sparse picture far less. The alpha channel is
+255 on every data pixel; `band` can make the top rows transparent for a caller
+that needs the pen layer to show through.
 
     python3 bmp_pack.py pack  ~/MIDI/a.mid  out/        # -> out/chunk1.png, ...
     python3 bmp_pack.py check out/ a.mid                # reads the PNGs back
@@ -39,8 +41,9 @@ def write_png(path: Path, bits: bytearray) -> None:
     write_png_at(path, W, H, bits)
 
 
-def write_png_at(path: Path, width: int, height: int, bits: bytearray) -> None:
-    """An 8-bit greyscale PNG, white paper and black ink, no filters.
+def write_png_at(path: Path, width: int, height: int, bits: bytearray,
+                 band: int = 0) -> None:
+    """An 8-bit RGBA PNG, white paper and black ink, no filters.
 
     Not 1-bit: Scratch resizes every bitmap costume to resolution 2 on load,
     and its resize path mishandles a sub-byte image -- a 1-bit costume that
@@ -48,24 +51,34 @@ def write_png_at(path: Path, width: int, height: int, bits: bytearray) -> None:
     pixel is what every bitmap costume in a Scratch project already is, and
     zlib still compresses the long white runs to a few kilobytes.
 
-    Written by hand because Pillow is not a dependency of the build and the
-    format at this depth is three lines of header.
+    `band` makes the top rows transparent instead. A storage costume covers
+    the pen layer, so the loader's text *is* pen strokes behind it: the text
+    band has to be a hole in the bitmap, not white paper. The data grid is
+    then written below the band, and the reader never enters it. Written by
+    hand because Pillow is not a dependency of the build and the format at
+    this depth is three lines of header.
     """
     stride = (width + 7) // 8
     rows = bytearray()
     for y in range(height):
         rows.append(0)                                   # filter: none
+        if y < band:
+            rows.extend(bytes((0, 0, 0, 0)) * width)
+            continue
         base = y * stride
         for x in range(width):
             bit = (bits[base + (x >> 3)] >> (7 - (x & 7))) & 1
-            rows.append(0 if bit else 255)
+            rows.extend((0, 0, 0, 255) if bit else (255, 255, 255, 255))
 
     def chunk(tag: bytes, body: bytes) -> bytes:
         return (len(body).to_bytes(4, "big") + tag + body
                 + zlib.crc32(tag + body).to_bytes(4, "big"))
 
+    # Bitmap resolution 1 is upscaled to 2 by Scratch, so every source pixel
+    # is 2 render pixels. Colour type 6 is RGBA: the transparent band is what
+    # lets the pen text through; the data pixels stay opaque.
     ihdr = (width.to_bytes(4, "big") + height.to_bytes(4, "big")
-            + bytes([8, 0, 0, 0, 0]))                    # depth 8, greyscale, no interlace
+            + bytes([8, 6, 0, 0, 0]))                    # depth 8, RGBA, no interlace
     path.write_bytes(b"\x89PNG\r\n\x1a\n"
                      + chunk(b"IHDR", ihdr)
                      + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
@@ -76,8 +89,8 @@ def bits_of(data: bytes) -> bytearray:
     """Bytes into the costume's bit grid, left to right.
 
     The copy is byte for byte, which is what puts bit 7 of the first byte on
-    the top-left pixel: `write_png` hands the rows to a 1-bit indexed PNG,
-    whose first pixel is the high bit of the first byte.
+    the top-left pixel: the writer walks the bit grid left to right, so the
+    first pixel of a row is the high bit of the first byte.
     """
     stride = (W + 7) // 8
     total = stride * H
@@ -140,20 +153,29 @@ def read_png(path: Path, width: int = W, height: int = H) -> bytes:
     """The bits of a PNG this file wrote, back out as packed bytes."""
     blob = path.read_bytes()
     pos, idat = 8, b""
+    color = 0
     while pos < len(blob):
         length = int.from_bytes(blob[pos:pos + 4], "big")
         tag = blob[pos + 4:pos + 8]
         body = blob[pos + 8:pos + 8 + length]
+        if tag == b"IHDR":
+            color = body[9]
         if tag == b"IDAT":
             idat += body
         pos += 12 + length
     rows = zlib.decompress(idat)
     stride = (width + 7) // 8
     out = bytearray(stride * height)
+    bpp = 4 if color == 6 else 1
     for y in range(height):
-        base = y * (1 + width) + 1
+        base = y * (1 + width * bpp) + 1
         for x in range(width):
-            if rows[base + x] < 128:
+            if bpp == 4:
+                r, g, b, a = rows[base + 4 * x:base + 4 * x + 4]
+                dark = a > 0 and r < 128 and g < 128 and b < 128
+            else:
+                dark = rows[base + x] < 128
+            if dark:
                 cell = y * width + x
                 out[cell >> 3] |= 1 << (7 - (cell & 7))
     return bytes(out)

@@ -56,6 +56,7 @@ class piano {
     // it into an edge gives a reading one pixel inside that edge.
     import "assets/frame.svg" as "Frame";
 
+    private _rsLine;                    // the loading text last drawn
     private _k;
     private _x;
     private _y;
@@ -1669,12 +1670,51 @@ class piano {
         }
     }
 
+    // The lazy release's first screen. The resource costume is a sprite, and
+    // Scratch's pen layer is behind every sprite: the top of the costume is a
+    // transparent band exactly so this text can be read through it. The
+    // progress line itself is written by the reader, so the monitor on a
+    // 480 x 360 stage and this text say the same thing.
+    private void resourceScreen() { // warp
+        pageTextCenter(Load.line1, Screen.w / 2, 22, "#dfe8f2", 1.5);
+        pageTextCenter(Load.line2, Screen.w / 2, 48, "#9fb3c8", 1.15);
+    }
+
     metadata greenFlag pos 0,0;
     public void greenFlag() {
         Looks.switchBackdrop("dark");
         // Before the first frame: every coordinate below is derived from the
         // stage the player actually handed us.
         screenMeasure();
+        Load.screen = 0;
+        if (Screen.w >= 640 && Screen.h >= 480) {
+            Load.screen = 1;
+        }
+        // The release pays the costume scan here. A 480 x 360 stage has no
+        // room for the text, so the resource sprite's variable monitors are
+        // the screen; a 640 x 480 one gets the pen. `resLazy` is 0 in the
+        // debug source and the resource sets `resources` to 2 at once.
+        if (Load.resLazy == 1 && Load.resources < 2) {
+            if (Load.screen == 1) {
+                // Repaint only when the *line* changes: a proportional line is
+                // thousands of pen strokes, `resRead` moves every byte, and the
+                // reader updates the text twice a second.
+                _rsLine = "";
+                while (Load.resources < 2) {
+                    if (Load.line2 != _rsLine) {
+                        Pen.eraseAll();
+                        resourceScreen();
+                        _rsLine = Load.line2;
+                    }
+                    Control.wait(0);
+                }
+                Pen.eraseAll();
+            } else {
+                while (Load.resources < 2) {
+                    Control.wait(0);
+                }
+            }
+        }
         Piano.total = Operators.round(Song.ticks * 60 / (16 * Song.tempo));
         Piano.clock = Sensing.daysSince2000();
         // The green flag restarts the project timer at 0, but `Piano.drawn`

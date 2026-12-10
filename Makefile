@@ -1,6 +1,6 @@
 PY ?= python3
 
-.PHONY: help install uninstall test hello demo assets rules sample npdemo np5 np5-release np5-upload np5-size np5-bank np5-piano np5-song np5-voices np5-meta serve i386-boot i386-memz np5-font np5-credit np5-hex np5-probe np5-msbasic np5-lx5 np-scratch scratch-audit scratch-slim decompile roundtrip grammar vscode-data check vscode-ext nvim-syntax nvim-check anim3d anim3d-show anim3d-embed tmreal rv64 rv64-oracle rv64-disk rv64-bios rv64-timer rv64-font rv64-glyph rv64-cprobe rv64-smode rv64-opensbi rv64-opensbi-sb3 rv64-opensbi-boot pen-dot pen-map clean
+.PHONY: help install uninstall test hello demo assets rules sample npdemo np5 np5-assets np5-release np5-upload np5-size np5-bank np5-piano np5-song np5-voices np5-meta serve i386-boot i386-memz np5-font np5-credit np5-hex np5-probe np5-msbasic np5-lx5 np-scratch scratch-audit scratch-slim decompile roundtrip grammar vscode-data check vscode-ext nvim-syntax nvim-check anim3d anim3d-show anim3d-embed tmreal rv64 rv64-oracle rv64-disk rv64-bios rv64-timer rv64-font rv64-glyph rv64-cprobe rv64-smode rv64-opensbi rv64-opensbi-sb3 rv64-opensbi-boot pen-dot pen-map clean
 
 # TurboWarp loads a build with
 #   https://turbowarp.org/?project_url=http://localhost:8000/build/<x>/<x>.sb3
@@ -228,7 +228,13 @@ np5-credit:
 
 # The player itself. It needs bank/synth.gm.jsw and song/song.jsw, both
 # generated: the first by np5-bank, the second by np5-song.
-np5:
+# The resource costumes are generated from the `.jsa` lists, so the debug
+# build has the same plan the release reads from. `resources.jsw` and
+# `assets/resources` are checked in; this keeps them in step after a song bake.
+np5-assets:
+	$(PY) tools/np5_resources.py generate
+
+np5: np5-assets
 	$(PY) -m jswc build userspace/np5/main.jsw -o build/np5.sb3
 
 # The special edition: the same player with a real sound font behind it. A
@@ -304,8 +310,13 @@ np5-lx5:
 # fails here instead of failing at the upload page. `NP5_RELEASE_MINIFY=0` for a
 # release-shaped build you want to read ids in.
 NP5_RELEASE_MINIFY ?= --minify --minify-require
-np5-release:
-	$(PY) -m jswc build userspace/np5/main.jsw -o build/np5-release.sb3 \
+# The release source has the `.jsa` imports removed and `Load.resLazy` 1: the
+# lists start empty and the reader fills them from the costumes at the first
+# green flag. The debug source keeps the imports and never pays the scan.
+NP5_LAZY_SRC = build/np5-release-src/main.jsw
+np5-release: np5-assets
+	$(PY) tools/np5_resources.py release-src --out build/np5-release-src
+	$(PY) -m jswc build $(NP5_LAZY_SRC) -o build/np5-release.sb3 \
 	    --enable hideObjectNames $(NP5_RELEASE_MINIFY)
 
 # Where the bytes are, against the two limits: `project.json` split into the
@@ -321,8 +332,9 @@ np5-size:
 # nothing else) and mp3 (the same samples, 5.8x smaller, but lossy and a few
 # milliseconds of encoder delay on each attack). `np5-release` stays the
 # artifact to open in the editor; this one exists only to be uploaded.
-np5-upload:
-	$(PY) -m jswc build userspace/np5/main.jsw -o build/np5-upload.raw.sb3 \
+np5-upload: np5-assets
+	$(PY) tools/np5_resources.py release-src --out build/np5-release-src
+	$(PY) -m jswc build $(NP5_LAZY_SRC) -o build/np5-upload.raw.sb3 \
 	    --enable hideObjectNames --minify
 	$(PY) tools/scratch_slim.py build/np5-upload.raw.sb3 \
 	    -o build/np5-upload.sb3 --bitrate $(NP5_UPLOAD_BITRATE)

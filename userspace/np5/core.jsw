@@ -729,6 +729,12 @@ class core {
 
     metadata greenFlag pos 0,0;
     public void greenFlag() {
+        // The lazy release has no song lists until the resource reader has
+        // walked the costumes. The menu is a pen page and would cover the
+        // progress screen, so nothing opens until the bitmap is gone.
+        while (Load.resLazy == 1 && Load.resources < 2) {
+            Control.wait(0);
+        }
         // The menu first, and every time this starts -- not just the first
         // time. A reader who has just opened the project has not asked for a
         // song; one whose song has just ended is about to ask for another, and
