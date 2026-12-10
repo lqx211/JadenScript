@@ -1676,6 +1676,11 @@ class piano {
     // progress line itself is written by the reader, so the monitor on a
     // 480 x 360 stage and this text say the same thing.
     private void resourceScreen() { // warp
+        // The same Pte face the pages use, from the same always-loaded
+        // `assets/lists/Pte.*` tables. `pageLayout` is what turns a caller's
+        // em into baked pixels (`Pte.pz`); without it the first loading frame
+        // draws the face at its 88-pixel bake size and the lines overlap.
+        pageLayout();
         pageTextCenter(Load.line1, Screen.w / 2, 22, "#dfe8f2", 1.5);
         pageTextCenter(Load.line2, Screen.w / 2, 48, "#9fb3c8", 1.15);
     }
