@@ -28,6 +28,11 @@ c. 需要FLDataV2或Base64(warp)+MIDI(warp)裸解释器，存的数据更多/所
 
 工作量过于庞大，NotePlayer从1.0到4.25，也经历了三个月，所以才研发了JadenScript （/Volumes/Server/JS2Twrp）让AI拥有写TurboWarp方块的能力，是时候好好用了，我们可以开始计划。目前计划继续保留支持的模块就是Piano和Graph，他们可以后续做性能监控，Graph可以先不迁移，Piano效果还是需要的。
 
+// 2026-12: 默认音色库换成 LX5_GM2_Complete.sf2 了（见 Makefile 的 BANK_*）。
+// 它每个音域一个采样，`--keys 4 --trim 2.5` 抽稀后是 89.9 MB 的工程，
+// scratch.mit.edu 能上传；每个乐器都是真采样，不再有「两个采样差二十个半音」。
+// gm.sf2 只作为轻量选项保留：make np5-bank BANK_SF2=…gm.sf2 BANK_PROGRAMS=all
+// BANK_KEYS=0 BANK_TRIM=0.
 */
 
 // ---- state the player and the banks share -------------------------------
@@ -35,7 +40,28 @@ c. 需要FLDataV2或Base64(warp)+MIDI(warp)裸解释器，存的数据更多/所
 // zero-based id the converter wrote.
 
 public Tick.tick = 0;
+public Tick.pos = 0;                   // the same clock, fractional, for the picture
 public Tick.active = 0;
+// A pause is not the end: `Tick.active` still means "the performance is on",
+// and `Tick.paused` means "on, but not moving". The two are separate because the
+// clock's own loop exits when `active` goes to 0 -- and a pause that took that
+// road would reopen the menu over the roll the reader was looking at.
+//
+// Everything a pause has to stop is downstream of this flag: the dispatcher does
+// not fire, `Tick.pos` does not creep, and `Tick.nextAt` is re-based every frame
+// so the paused wall-clock time is not drained as a catch-up burst on resume
+// (`Tick.resync` would turn that into a seek).
+public Tick.paused = 0;
+// Where a seek is going. A broadcast carries no payload, and the jump is the
+// clock's to make -- the mixer, the tempo and the cursors all live in `core` --
+// so the settings page leaves the destination here and rings `playerSeek`.
+public Tick.seekTo = 0;
+// Set by Q. A stop and the end of a song are the same *clock* fact (`Tick.active`
+// goes down) and different *intentions*: the end means "and now, REPEAT?", the
+// stop means "leave". Without this, a player with REPEAT on could not be quit
+// from the keyboard -- Q would end the pass and the repeat would start it again,
+// which is exactly what a stop must never do.
+public Tick.quit = 0;
 public Tick.wait = 4;
 public Tick.rest = 0.0625;   // beats per tick
 // The clock's catch-up: a tick shorter than a frame cannot be paced by a
@@ -55,33 +81,144 @@ public Tick.nextAt = 0;          // Sensing.timer() value the next tick is due a
 // the song that asked for it.
 public Tick.gen = 0;
 public Tick.maxNotes = 400;      // note-ons one frame may dispatch
+// and the skips it may step over. A skip is a handful of reads, so this is only
+// a guard against one monstrous tick (a hundred thousand rows) holding a frame
+// open too long -- it is high enough that a real tick never reaches it.
+public Tick.maxSkips = 20000;
+public Tick.skips = 0;
 public Tick.resync = 2;          // seconds behind before the clock gives up
 
 public Player.cursor = 1;          // index into Player.EvTick
 public Player.startEv = 0;         // event index handed to the next clone
+include "prog.tables.jsw";
+
 public Player.midiSpeed = 120;     // BPM, overwritten by the tempo events
 public Player.bendRange = 2;       // semitones at full bend
 public Player.voices = 0;          // notes currently sounding, tails included
 // One clone per sounding note, so this is the clone budget: the most notes that
-// may ring at once, and the only thing that can stop a note from being played.
-// There is no musical filter -- every note of the song goes to the engine, which
-// is what a black MIDI needs (the "velocity x seconds" energy rule that used to
-// thin quiet notes here deleted real notes at exactly the density it was meant
-// to help). The project's `_twconfig_` raises TurboWarp's cap to Infinity, so on
-// TurboWarp all 1200 can sound; scratch.mit.edu enforces its own cap of 300 and
-// silently refuses the clones past it, and a refused clone never counts itself,
-// so the books stay exact there too.
+// may ring at once. There is no musical filter -- every note of the song is an
+// event and reaches the engine if a voice is free (the "velocity x seconds"
+// energy rule that used to thin quiet notes here deleted real notes at exactly
+// the density it was meant to help). A note past the budget still counts in
+// `notesPlayed` and still draws on the keyboard; it just cannot sound, and
+// `skipped` says how many were in that position. The project's `_twconfig_`
+// raises TurboWarp's cap to Infinity, so on TurboWarp all 1200 can sound;
+// scratch.mit.edu enforces its own cap of 300 and silently refuses the clones
+// past it, and a refused clone never counts itself, so the books stay exact.
 //
 // (A pool of reusable voices would need no clones at all and is faster, but it
 // is audibly wrong -- see voice.inc.jsw.)
 //
-// The loader also uses it as the number of voice ids a song may use: `EvVoice`
-// is checked against it, and `Song.pool` (the size of the converter's voice
-// table) is set from it.
+// The loader also uses it as the number of voice ids a song may use: a pasted
+// note without a free id is emitted with voice -1 (visual only), so the pool
+// bounds the *audio*, never the score.
 public Player.maxVoices = 1200;
-public Player.skipped = 0;           // notes dropped at the clone budget, for the record
+// How many of a single tick's notes may actually sound. A black MIDI can put
+// tens of thousands of note-ons on one tick; the 1200-voice pool already caps
+// the total, but 1200 clones arriving together still stalls the frame. Notes
+// past this cap become visual-only rows (voice -1) -- or are dropped from the
+// picture as well, depending on `Player.filter`. 64 is above any ordinary
+// chord.
+public Player.tickVoices = 64;
+// What the filter does with the notes it will not sound. Three answers, and
+// the choice is the user's because they are three different questions:
+//
+//   0 OFF    nothing is filtered. Every note that has a sample gets a voice,
+//            up to the 1200-voice pool -- which is the honest reading of a
+//            black MIDI (it sounds like one), and the slowest.
+//   1 AUDIO  (default) the notes a performance cannot carry -- past the
+//            per-tick cap, or a repeated placement of the note already there
+//            -- are sound-only casualties: they still fall, still light the
+//            keyboard and still count, so no art disappears. Only the sound is
+//            thinned.
+//   2 FULL   the same notes are dropped from the falling-note table as well:
+//            the picture is thinner, which is what a machine that cannot keep
+//            up with a 15-million-note file needs. They still light the
+//            keyboard through the event stream, so the art in the keys stays.
+//
+// A repeated placement -- the same key twice at the same tick -- is always
+// drawn once: it is the same pixels and the same sound, so drawing it twice
+// costs strokes and shows nothing.
+public Player.filter = 1;
+// One per event row: why the filter would not sound it. 0 normal, 1 a repeated
+// placement, 2 past the tick's audio cap. The picture reads it too (see
+// `Player.filter`).
+public Player.EvFilt = [];
+// BLACK MIDI mode. A file with a hundred thousand note-ons cannot be performed
+// with the care an ordinary song gets: every note wants a clone, a thread, a
+// sample slot and a release ramp, and a piano sample transposed thirty semitones
+// to reach a free slot is the "square wave" a dense file turns into. So a file
+// that big is performed *cheaply* -- the same sound source SOUND MODE asks for,
+// but with a smaller voice budget, no release ramp, no retrigger, and a note
+// outside the keyboard dropped instead of transposed (see `voice.inc.jsw` and
+// `dispatch`). It is switched on by the loader (`Player.blackNotes`) and can be
+// switched by hand on the settings page.
+public Player.black = 0;
+public Player.blackNotes = 100000;  // note-ons in the file that mean "black MIDI"
+// The pitch range black mode will *sound*. It is not the piano's 88 keys but
+// the bank's own mapping: the piano here is ten samples with roots from 36 to
+// 103, and `Bank.voice` answers for all 128 notes by stretching the nearest one
+// -- which is what a SoundFont is for. 21..108 was a guess at "A0..C8" and it
+// dropped the low end of Pi.mid's melody, so the range is the whole MIDI one
+// and the bank decides what has a sample (`Player.EvVoice < 0`).
+public Player.blackLo = 0;
+public Player.blackHi = 127;
+// How many notes may be sounding at once in black mode -- a thread budget, not
+// the bank's: past it the note is skipped and counted, exactly like a voice-pool
+// refusal. `maxVoices` is 1200 because a chord can be that wide; a hundred
+// thousand notes only ever need a few dozen sounding at a time, and every extra
+// one is a thread the clock has to step.
+public Player.blackVoices = 64;
+// A black MIDI's tracks are wildly unequal: in Pi.mid two tracks carry three
+// and nine thousand notes -- the tune -- and another two carry a third of a
+// million. Handing the voice budget out in file order therefore spends all of
+// it on the accompaniment and the tune is never heard at all. `Player.priNps`
+// is the line between the two: a track that plays no more notes a second than
+// this is a *line* and may take the budget from the textures, which is why
+// `blackReserve` voices are kept out of a texture's reach. See `loader.jsw`.
+public Player.priNps = 14;
+public Player.blackReserve = 26;    // voices a texture (a track above `priNps`) may not use
+// Which build this is, shown on the *debug* page. A player that is "still
+// broken" is very often a *previous* build still open in a tab (or a cached one),
+// and a screenshot cannot otherwise say which code the person is looking at --
+// three separate reports of the same bug were all a build from before its fix.
+// Bump this whenever the player changes.
+//
+// The version the settings page shows is not this: it is `Meta.*`, declared one
+// file over in version.jsw, so that a release is one edit in one place.
+public Build.tag = "R5";
+include "version.jsw"
+public Player.skipFilter = 0;       // notes the FILTER dropped before trying to sound
+public Player.skipCap = 0;          // notes dropped past the voice budget, for the probe
+public Player.skipVoice = 0;        // notes the bank had no voice for, for the probe
+public Player.skipRange = 0;        // notes outside the keyboard, for the probe
+// The voice ids a black MIDI may plan with. Not the clone cap -- `blackVoices`
+// is that -- but the number of notes that can be given a voice at all, which is
+// how many of them can overlap. Pi.mid runs fifteen thousand notes a second with
+// several thousand sounding at once, so 1200 was exhausted in the first minute
+// and the rest of the file became a silent picture.
+public Player.blackPool = 24000;
+public Player.filterName = ["OFF", "AUDIO", "FULL"];
+// What happens when the last bar is over: the menu, where the next song is
+// chosen (the player's own answer), or nothing at all. The second is for a
+// harness that wants one pass of a song and would otherwise watch it start again
+// -- `tools/np5_probe.js` holds the menu down, which is also what dismisses it
+// when the song ends.
+public Player.repeat = 1;
+public Player.skipped = 0;           // notes with no clone: past the budget or voice -1
+// Where the song *stops*, which is not quite where its last event is: the roll
+// is a grid of bars, so the end is the bar that contains the last note. `prepare`
+// rounds `Song.ticks` up to it once per song, and both the clock and the ruler
+// read this -- one number, so the picture cannot end before the sound or the
+// scale before the picture.
+public Song.endTick = 0;
 public Player.notesPlayed = 0;     // note-ons dispatched, for the HUD
 public Player.nps = 0;             // notes a second, as measured for the HUD
+// Where the credit line sits: the y of the keyboard's back edge, plus the height
+// of the line. The frame loop writes it once a frame (it is derived from the
+// camera) and the credit sprite reads it, so the two can never disagree about
+// where the keyboard is. See `credit.jsw`.
+public Piano.creditY = 0;
 public Piano.hue = [];             // 128, MIDI track + 1 that lit the key (0 = none).
                                    // The example colours by track, not by channel.
 public Piano.end = [];             // 128, tick at which that key's note ends
@@ -103,23 +240,100 @@ public Piano.isBlack = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0];
 // changing shape.
 public Piano.depth = 700;
 public Piano.horizon = 250;
-// The projection's scale -- `150 * x / z` in the example, which calls the same
-// number FOV and Y. Zoom, in effect, and the third knob on the settings page.
+// The projection's scale at the 480 x 360 design size -- `150 * x / z` in the
+// example, which calls the same number FOV and Y. Zoom, in effect, and the
+// third knob on the settings page. The picture is drawn at this FOV and then
+// stretched to the measured stage (see `Screen.sx` / `Screen.sy` below), so the
+// knob is a zoom at every resolution rather than a raw screen constant.
 public Piano.fov = 150;
+// How far a note may be transposed to reach a *different* sample, in semitones.
+// The bank keeps its samples four semitones apart at most (`BANK_MAX_GAP` in the
+// Makefile), so a note's own slot is already within four of it; a detune of one
+// or two more is unheard
+// and a free slot is worth taking, while anything further is a wrong note -- and
+// a wrong note is worse than a cut one, because the bank's own answer (`_ideal`)
+// already sits inside the instrument's sample spacing. A dense chord used to
+// reach +/-36 and sound like a chipmunk.
+public Piano.maxMove = 2;
+// The release ramp a voice fades along when its note ends: `Piano.releaseSteps`
+// volume steps over `Piano.releaseTime` seconds, on a square curve (the ear
+// hears loudness logarithmically, so a linear ramp sounds like it stops and
+// then drops). Twelve steps over 0.18 s is a damper, not a cut -- at 60 fps
+// that is a step a frame, and the step is at most 3% of a level that is
+// already quiet. It costs one thread step per step, which is why it is a knob
+// and not a constant: a machine that cannot keep up can turn it down without
+// losing the fade, only its resolution. BLACK MIDI mode does not use it at all
+// (see `voice.inc.jsw`) -- a hundred thousand notes cannot pay for it.
+public Piano.releaseSteps = 12;
+public Piano.releaseTime = 0.18;
+// A drum is mixed under the melodic side, not with it: a kit's samples are
+// mastered for a drum machine that has nothing else playing, and against a piano
+// and a bass they sit on top of everything -- every kit hit was the loudest thing
+// in the song. Seven tenths is the level they were being turned down to by ear,
+// and it is applied where the velocity is (see `voiceMix`), so a program change
+// to a kit does not need a second fader the runtime has to keep in step.
+public Piano.drumGain = 0.7;
+// How long a drum fades over at the end of its sample. Not
+// `Piano.releaseTime`: 0.18 s of ramp is right for a *note*, whose sample is
+// two seconds of sustain, and wrong for a hit -- a kick's sample is 0.28 s, so
+// an 0.18 s fade would shape two thirds of the drum and turn it into a thump
+// with no body. A kit sample is already a one-shot cut at the end of its own
+// decay, so this only has to hide the cut.
+public Piano.drumFade = 0.06;
+// The font's instruments are mastered a touch under the level the mix wants: a
+// piano alone in a sample set sits right against another instrument, and in this
+// mix it disappeared under the drums and the bass. Ten percent up on the *mixed*
+// volume (not on the velocity, which is squared -- a tenth there is two tenths of
+// level) puts it back where a listener expects the melody to be. The final clamp
+// to 100 takes the last percent off a full-velocity note rather than letting the
+// engine flatten it.
+public Piano.noteGain = 1.1;
+// ---- the screen ----------------------------------------------------------
+// The stage is the screen, and vanilla Scratch has no block for its size.
+// `piano.jsw` measures it with a 2 x 2 opaque costume and `touching edge`, the
+// same walk `userspace/i386/display.jsw` uses for the emulator's pane: it reads
+// the renderer's own answer, so it sees a TurboWarp window, a Scratch pane or
+// an editor that was dragged into a new shape. Every fixed coordinate in the
+// project is derived from these four numbers instead of assuming 480 x 360.
+//
+// The two scales are separate on purpose. `sx` and `sy` stretch the 3D scene to
+// the stage, preserving the design's proportions at any aspect ratio; `ui` is
+// the smaller of them, so the pen font stays square instead of being widened
+// with the picture. At 480 x 360 all three are 1 and every drawing is exactly
+// what it was before.
+public Screen.w = 480;             // measured stage width, in stage pixels
+public Screen.h = 360;             // measured stage height
+public Screen.sx = 1;              // w / 480, the 3D scene's horizontal scale
+public Screen.sy = 1;              // h / 360, the 3D scene's vertical scale
+public Screen.ui = 1;              // the terminal and HUD glyph size: always 1
+public Screen.ox = 0;              // where the scene's origin sits on the stage
+public Screen.oy = 0;              // (the picture hangs from the bottom edge)
+public Screen.measured = 0;        // 1 once `touching edge` answered
+public Screen.frames = 0;          // passes since the last re-measure, for the probe
+public Screen.at = 0;              // Sensing.timer() at the last re-measure
 public Piano.fps = 0;              // measured, shown in the HUD
+// How many times the keyboard has been painted. The DAW's claim is that the
+// piano's screen is *gone*, and "gone" is exactly this number not moving while
+// the DAW is up -- a pixel is an approximation of it and this is the fact.
+public Piano.keysPaints = 0;
 public Piano.clock = 0;            // days since 2000 at the last measurement
 public Piano.total = 0;            // the song's length in seconds, for the HUD
 // Notes a second, and where the HUD's two counters stand. `npsNote` is
 // `Player.notesPlayed` at the last whole second, so the rate is a count over a
 // second rather than a frame's count times a frame rate -- the second kind of
 // number jumps by tens between frames and says nothing.
-public Piano.npsAt = 0;            // Sensing.timer() at the last measurement
-public Piano.npsNote = 0;          // Player.notesPlayed then
+public Piano.npsAt = 0;            // song seconds at the last measurement
+public Piano.npsNote = 0;          // notes heard at the last sample
+public Piano.heard = 0;           // notes sounded so far, `notesPlayed - skipped`
 // The lyric line's cursor. It only moves forward, because a lyric is looked up
 // once every few frames and the playhead only moves on -- a seek back is the one
 // case that resets it, and the tick test in `hud` notices that on its own.
 public Piano.lyric = 0;
-public Piano.ticks = 0;            // loop iterations, which is the real frame count
+public Piano.ticks = 0;            // repaints in the last FPS interval, the picture's real frame count
+// Repaints since the green flag, and only a test wants this: a pen layer has no
+// partial update, so what a screen is *worth* is strokes per frame, and the FPS
+// number above is a rate with no picture in it.
+public Piano.paints = 0;
 public Piano.drawn = 0;            // Sensing.timer() at the last repaint
 // Seconds between repaints. Not "as often as possible": TurboWarp runs this
 // project at 180 fps (see the `_twconfig_`), and a repaint is ~600 pen blocks,
@@ -129,31 +343,104 @@ public Piano.drawn = 0;            // Sensing.timer() at the last repaint
 // keep up, and it is the part that is allowed to fall behind. 20 repaints a
 // second is smoother than the eye needs for a falling-note view; scratch PFA
 // caps its own redraw at 125 ms (8 a second).
-public Piano.redraw = 0.05;
+public Piano.redraw = 0.02;
+// The tick the picture was last drawn at. The render loop redraws when this and
+// `Tick.tick` disagree -- one picture per tick, see `piano.jsw`.
+public Piano.frameTick = -1;
+// The picture's vertical stretch, about the keyboard's front edge: 1 is the
+// plain projection, and more than that lifts the far end of the roll -- and
+// the horizon with it -- without moving the keys. The arrow keys change it
+// while the settings page is closed.
+public Piano.tilt = 1;
+public Piano.tiltStep = 0.05;
+public Piano.tiltS = 1;            // `sy * fov * tilt`, recomputed each frame
+public Piano.tiltT = 0;            // the offset that keeps the keys where they are
+// The HUD's own strip and clock: the height it keeps at the top of the stage,
+// when it was last painted, and whether its text has changed since.
+public Piano.hudH = 42;
+public Piano.hudAt = 0;
+public Piano.textCells = 0;       // cells the last `text` drew, for `termWrite`
+public Piano.hudDirty = 1;
+public Piano.hudPaints = 0;        // HUD repaints, for the probe
+public Piano.hudLines = ["", "", "", "", "", ""]; // the strings the HUD drew, for the probe
+public Piano.fits = 0;             // screenFit calls, for the probe
+public Piano.hudRate = 0.1;        // seconds between HUD repaints
+public Piano.fullClear = 0;        // paint the whole stage next frame, strip included
 // How long one repaint may spend drawing notes. Past it the frame keeps what it
 // has drawn and the rest of the window waits; a dense passage then looks like it
 // is being drawn "late", which is what it is, rather than the music stalling.
 public Piano.drawBudget = 0.006;
+// How many notes the picture may draw in one frame in BLACK MIDI mode. The
+// stride is `seen / drawMax`, so a file with ten thousand notes in the window
+// draws one in five and a file with two thousand draws all of them. A note is
+// two pen lines, so this caps the picture at about four thousand strokes a
+// frame: measured in the browser on Pi.mid (three million notes, a quarter of a
+// million in the window), four thousand strokes and two thousand both hold 43
+// fps, so this is a ceiling for a slower machine rather than a cost paid now.
+public Piano.drawMax = 2000;
+public Piano.stride = 1;           // notes drawn 1 in `stride`, set by the census
+public Piano.strideHits = 0;       // times that number has changed, for the probe
+public Piano.seen = 0;             // rows the frame's draw walk visited
+// The window's own census, a few times a second: how many rows are between the
+// horizon and the keys, and the stride that draws `drawMax` of them. Counted
+// separately because the draw walk is bounded by the stride it is handed.
+public Piano.window = 0;           // rows last counted in the window
+public Piano.countAt = 0;          // Sensing.timer() of that count
+public Piano.countSec = 0.4;       // how often it is taken again
+public Piano.countMax = 300000;    // rows one count may visit
 
 // The renderer's cursor: the first row of Note.* that may still be on screen.
 // Notes are in start order, so one moving index saves scanning 15,000 rows.
 public Note.cursor = 1;
+// The MIDI channel each note was sent on, 0..15, filled by the loader beside the
+// other note columns (`Note.trk` cannot answer it: that is the *hue*, which is
+// the track for a multi-track file). The DAW's tracks are channels, so this is
+// what they are cut by -- and it is the same number a mute or a solo would have
+// to act on, which is why it is a column and not a count.
+public Note.chan = [];
+// The velocity of each note-on, 1..127, the fourth column of an event list and
+// the number a key is drawn at. Not used by the player's own mix (that is
+// `Mix.*`, and a note's own velocity is already folded into the event the
+// dispatcher sends), so it is a column of the table, not of the sound.
+public Note.vel = [];
 
 public Voice.off = [];             // one note-off counter per voice id
 
 public Mix.epoch = 0;              // bumped on any channel change
 public Mix.synced = 0;             // the epoch the sounding notes have been told about
+// The metronome: `M`, or the last row of the settings page. NP4 had one and it
+// is the reason its files could be practised rather than just heard, so this is
+// the same idea at this player's resolution: a click on every beat, accented on
+// the bar, counted off the tick itself so a tempo change or a seek keeps it in
+// time (`Tick.rest` is 1/16 beat, so a beat is sixteen ticks).
+public Player.metronome = 0;
+public Player.beatsPerBar = 4;
+public Player.metroGain = 70;      // percent: a click has to be *under* the song
 public Mix.pedal = [];             // 16, 1 while the sustain pedal is down
 public Mix.expr = [];              // 16, CC11 expression, 0..127
-public Pedal.voice = [];           // notes the pedal is holding open
-public Pedal.chan = [];            // and the channel each of them is on
 public Mix.bend = [];
 // The GM program each channel is on. Only the SCRATCH sound mode reads it: the
 // sample bank resolved the program into a sprite and a slot when the song was
 // baked. A song baked in has program changes too -- they are kind 2 events.
 public Mix.prog = [];
 public Mix.vol = [];
+// The meters: the level the channel's last note asked for, in MIDI's own 0..127,
+// and the one the bar is drawn at -- an impulse attacks at once and falls back a
+// little every frame, which is what makes a meter read as a meter.
+public Mix.lvl = [];
+public Mix.lvlD = [];
 public Mix.pan = [];
+// Which controls the *reader* has taken off the file, one bit a knob: 1 pan,
+// 2 pitch, 4 volume. A locked control ignores the song's controllers and the
+// knob itself still turns -- the file is being mixed by hand, which is the one
+// thing a sequencer must not take back.
+public Mix.lock = [];
+// The pitch a track is bent to, in MIDI's own units: -8192..+8191, where 4096
+// is a semitone, so the full swing is two semitones either way -- the bend range
+// every synth is born with. Not the file's -- `Mix.bend` is that one, live, and
+// it returns to zero when the wheel does. This one stays where it was put. The
+// knob shows the two added together, which is the pitch the notes come out at.
+public Mix.pitch = [];
 
 // ---- the player's own three knobs, live ----------------------------------
 // Everything above is the *song's*: channel faders and expression, driven by
@@ -179,8 +466,11 @@ public Mix.mod = [];              // 16, CC1 modulation wheel
 public Mix.reverb = [];           // 16, CC91 (not baked yet)
 public Mix.chorus = [];           // 16, CC93 (not baked yet)
 public Mix.variation = [];        // 16, CC70 (not baked yet)
-public Mix.bankMsb = [];          // 16, CC0  (not baked yet)
-public Mix.bankLsb = [];          // 16, CC32 (not baked yet)
+public Mix.bankMsb = [];          // 16, CC0, the bank select's high half
+public Mix.bankLsb = [];          // 16, CC32, the low one: GM2 picks a kit
+                                  // with it and a variation bank with both
+public Mix.perc = [];             // 16, 1 when that bank is the drum kits
+
 public Mix.active = [];           // 16, notes sounding on each channel
 public Set.debug = 0;             // the debug page, toggled with D
 
@@ -189,15 +479,279 @@ public Mix.masterPan = 0;          // -100..100, added to the channel's pan
 public Mix.masterPitch = 0;        // tenths of a semitone, added to note + bend
 
 public Set.open = 0;               // 1 while the page is up
-public Set.cursor = 1;             // selected row, 1..Set.rows
-public Set.rows = 10;              // 10 rows: three of them the player's own knobs
+// The interface language: 0 English, 1 简体中文. The menu's four items and the
+// language page itself read it; the rest of the pages are still English and can
+// follow the same two-branch shape one string at a time.
+public Set.lang = 0;
+// The fade the pages appear and disappear on. `fade` is the transparency the page
+// is painted at, so opening one ramps from 100 to 0 and closing one ramps back;
+// `fadeSec` is wall-clock seconds, because a fade counted in frames is over
+// before it is seen at 180 frames a second, and `fadeStep` is how often the page
+// is worth repainting while it moves (it is four thousand pen strokes, so not
+// every frame).
+public Set.fade = 100;             // 0 solid, 100 invisible
+public Set.fadeTo = 0;             // ... and the end of the current ramp
+public Set.fadeFrom = 100;         // where it started
+public Set.fadeAt = 0;             // Sensing.timer() at that start
+public Set.fadeSec = 0.18;         // how long a fade takes
+public Set.fadeStep = 0.03;        // ... and the shortest gap between two repaints
+// The least time a load screen's progress step stays on screen. The parse is
+// faster than the eye: four steps inside one frame is a flicker, so the screen
+// holds each one and the result waits for the last (see `home.jsw`).
+public Set.stageSec = 0.25;
+public Set.leave = 0;              // 1 while a page is fading out to be closed
+// The menu that comes up before a song does, and again when one ends. It lives in
+// home.jsw; these are the only fields the rest of the project reads.
+public Home.open = 1;              // 1 while the menu is up
+public Home.sel = 1;               // the item under the cursor, 1..4
+public Home.page = 0;              // 0 the menu, 1 "how to use", 2 the load
+                                   // screen, 3 the language page
+public Home.lang = 0;              // the language under the cursor, 0..1
+public Home.langHit = 0;           // the row under the pointer, 0 for none
+public Home.globe = 0;             // 1 while the pointer is on the language control
+public Home.hover = 0;             // the item under the pointer, 0 for none
+public Home.back = 0;              // 1 while it is on the help page's back link
+public Home.hp = 1;                // the help page being read, 1..4
+// The load screen (`Home.page` 2). A paste is parsed on the spot and a big file
+// takes seconds, so the screen has three states: waiting, loaded, failed.
+public Home.load = 0;              // 0 waiting, 1 loaded, 2 failed, 3 choose the
+                                   // filter, 4 filtering (see `homeLoad`)
+public Home.filterSel = 2;         // the answer under the cursor on that page, 1..3
+public Home.filterHit = 0;         // the row the pointer is on, 0 for none
+public Home.pruneAt = 0;           // Sensing.timer() when the pass was asked for
+public Home.loadErr = 0;           // ... and the code `Load.error` gave
+public Home.okAt = 0;              // Sensing.timer() when a result appeared
+public Home.ok = 0;                // 1 while the pointer is on the result's button
+public Home.okDown = 0;            // 1 between pressing it and letting go
+// 1 once the keyboard has been quiet since the paste box closed. The Enter that
+// submits the box is still down when the load finishes, and a result screen that
+// reads it as a press is gone before it is drawn.
+public Home.stage = 0;             // the step the load screen is showing, 0..4
+public Home.stageAt = 0;           // ... and when it was painted first
+public Home.arm = 0;
+public Home.down = 0;              // 1 between pressing the pointer and letting go
+public Set.cursor = 1;             // selected row, 1..Set.rows, in the page's own order
+public Set.rows = 17;              // VIEW five, PLAY six, SOUND four, TRANSPORT two -- see settings.jsw
+// Repeat, as the *reader* means it: the song finishes and starts again by
+// itself, without the menu in between. `Player.repeat` is the other question --
+// whether the green-flag loop comes back to the menu at all -- and it stays on
+// because a player with no way back to the menu is a dead end.
+public Set.repeat = 0;
+// Playback speed in percent. 100 is the file's own tempo; below it is a practice
+// speed, above it is a rehearsal speed. The score does not change and neither
+// does any sample's pitch -- only the clock's tick length, which is why it can be
+// changed while a song is playing.
+public Set.speed = 100;
+public Set.scroll = 0;             // design pixels the row pane is scrolled up, drawn
+public Set.want = 0;               // ... and where it is gliding to
+public Set.glideFrom = 0;          // where the current glide started, and when
+public Set.glideTo = 0;
+public Set.glideAt = 0;
+public Set.glideSec = 0.18;        // seconds a glide takes, whatever the frame rate
+public Set.wheelStep = 10;         // design pixels one wheel notch scrolls the pane
+public Set.edit = 0;               // the row whose value is being typed, 0 for none
+public Set.text = "";              // that field's buffer
+public Set.typeHeld = "";          // the key the field saw last, for its edge
+public Set.caretAt = 0;            // when the caret last blinked
+public Set.hoverCtl = 0;           // the control part under the pointer, 0 for none
+public Set.drop = 0;               // the row whose dropdown is open, 0 for none
+public Set.dropIw = 0;             // the option it highlights
+public Set.dropAt = 0;             // when it started opening or closing
+public Set.dropOp = 1;             // 1 opening, -1 closing
+public Set.marq = 0;               // 1 while the song's name is marqueeing
+public Set.marqAt = 0;             // when its current cycle started
+public Set.marqX = -9999;          // the offset it was last painted at
+public Set.marqW = 0;              // the name's width, measured once
+public Set.marqGap = 24;           // the air between two copies of the name
+public Set.marqSpeed = 38;         // design pixels a second
+public Set.hoverBack = 0;          // 1 while the pointer is on "back to player"
+public Set.iconOn = 0;             // 1 while it is on the settings icon
+public Set.iconDown = 0;           // 1 between pressing that icon and letting go
+public Set.hover = 0;              // the row the pointer is over, 0 for none
+public Set.hoverSec = 0;           // ... and the sidebar item
+public Set.drag = 0;               // 1 while the pointer is down on the page
+public Set.dragY = 0;              // where it went down, in design pixels
+public Set.dragS = 0;              // Set.scroll at that moment
+public Set.dragMove = 0;           // 1 once the drag has moved far enough to be one
+public Set.side = 116;             // the sidebar's width, in design pixels
+public Set.rowH = 30;              // a row's height, and the pane's page size
+public Set.vpTop = 78;             // the pane's viewport, top and bottom: the
+public Set.vpBot = 322;            // bottom follows the stage (see pte.inc.jsw)
 public Set.dirty = 1;              // repaint the page next frame
 public Set.painted = 0;            // Sensing.timer() at the last page repaint
 public Set.held = "";              // the key that was down at the last poll
 public Set.sound = 0;              // 0 the sample bank, 1 Scratch's own notes
+public Set.blackKey = "";          // the B key's edge, see settings.jsw
+public Set.view = 0;               // 0 the 3D roll, 1 flat: notes fall straight down, 2 the DAW
+// ... and the DAW's own state. `Daw.on` is the mode, `Set.view` is the *request*:
+// the two are separate because a request can be refused (three gates) and because
+// a mode has to be left when the thing it was showing goes away -- loading a
+// black MIDI while the DAW is open must land on the roll, not on a grey page.
+public Daw.on = 0;                 // 1 while the DAW's screen is up
+public Daw.open = 0;               // 0 no dialog, 1 the warning (Yes/No), 2 a refusal (OK)
+public Daw.reason = 0;             // 1 black MIDI, 2 too many notes, 3 screen too small
+public Daw.sel = 1;
+// ---- the tracks -----------------------------------------------------------
+// One row per channel that has notes (`dawPrepare` fills these). The lists are
+// parallel and 1-based on the row, not on the channel: a song that uses three
+// channels numbers its rows 1, 2, 3, and `Daw.rowCh` says which channel each one
+// is.
+public Daw.rowCh = [];             // row -> channel, 1..16
+public Daw.rowN = [];              // row -> how many notes it carries
+public Daw.rowT0 = [];             // row -> its first tick
+public Daw.rowT1 = [];             // row -> its last one
+public Daw.rowK0 = [];             // row -> its lowest key
+public Daw.rowK1 = [];             // row -> its highest one
+public Daw.N = [];                 // 16, notes per channel, the working copy
+public Daw.mT = [];                // a visible note's tick
+public Daw.mL = [];                // ... its length, in ticks
+public Daw.mK = [];                // ... its key
+public Daw.mC = [];                // ... and its channel
+public Daw.mkN = 0;                // how many are in those lists
+public Daw.mkMax = 3000;           // the cap, so a zoomed-out song still draws
+public Daw.mkAt = -1;              // the view they were taken for
+public Daw.mkSpan = -1;
+public Daw.mkNote = -1;
+public Daw.mkStep = 0;             // which notes the picture keeps: every Nth of
+public Daw.mkFor = -1;             // the whole song, fixed for the whole song --
+                                   // a stride taken from the *window* re-picked
+                                   // its notes on every pan and the picture
+                                   // shimmered
+public Daw.rowOf = [];             // channel -> track row, 0 when it has none
+public Daw.rows = 0;               // rows in the table, i.e. tracks with notes
+public Daw.prepared = 0;           // 1 once it has been filled for this song
+public Daw.forNotes = -1;          // the note count it was built from
+public Daw.rowH = 30;              // one track row, header and clip together
+// ---- the view -------------------------------------------------------------
+// An arrange window is a *window*: the song is wider than the screen, and what
+// is on screen is a window of ticks at some scale. Two sliders at the top right
+// move it, the way Logic's do -- the horizontal one changes how many ticks fit
+// (`zx`), the vertical one how tall a track is (`zy`). The pane itself follows
+// the playhead, so a song that is playing scrolls without being touched.
+public Daw.knobRow = 0;            // the track whose knob is held, 0 none
+public Daw.knobKind = 0;           // 1 = the pan knob, 2 = the pitch knob, 3 = the fader
+public Daw.knobMoved = 0;          // whether that press has moved yet: no is a click
+public Daw.knobX0 = 0;             // where that knob's drag started, in its own units
+public Daw.hovRow = 0;             // the track whose knob the pointer is over
+public Daw.hovKind = 0;            // ... and which of the two it is
+public Daw.kLo = 21;               // the lowest key an arrange row draws
+public Daw.kHi = 108;              // ... and the highest
+public Daw.knobY = 0;              // the pointer's y when that press began
+public Daw.fL = 0;                 // the master fader's left edge
+public Daw.fR = 0;                 // ... and its right one
+public Daw.mHov = 0;               // 1 while the pointer is on it
+public Daw.mDrag = 0;              // 1 while the master fader is held
+public Daw.mDb0 = 0;               // its dB when that drag began
+public Daw.mX0 = 0;                // ... and where the pointer was
+public Daw.knob0 = 0;              // ... and the trim it started from
+public Daw.zx = 1;                 // horizontal zoom, 1..16
+public Daw.zy = 3;                 // vertical zoom, 1..8 (a track's height)
+public Daw.side = 196;             // the header column's edge, published for the
+                                   // playhead sprite, which draws on its own layer
+public Daw.bar = 66;               // the transport, plus the toolbar under it
+public Daw.menu = 0;               // 1 edit, 2 functions, 3 view; 0 none
+public Daw.menuRow = 0;            // the item under the pointer, 1..n
+public Daw.ask = 0;                // 0 = enter the DAW, 1 = quit the player
+public Daw.follow = 1;             // scroll in play: the playhead pinned to the middle
+public Daw.tip = "";               // what the knob tag says, "" while there is none
+public Daw.pgC = [];               // program changes: the channel of each
+public Daw.pgT = [];               // ... its tick
+public Daw.pgP = [];               // ... and the program it switched to
+public Daw.hov = 0;                // the toolbar button under the pointer, 0 none
+public Daw.tx = [];                // the six toolbar buttons' left edges
+public Daw.tw = [];                // ... and their widths
+public Daw.txLang = -1;            // the language they were measured in
+public Daw.pad = 1;                // digits the LCD's bar field is padded to               // the transport bar's height, likewise
+public Daw.viewAt = 0;             // the tick at the pane's left edge
+public Daw.viewSpan = 1;           // ticks across the pane
+public Daw.rowAt = 1;              // the first track row drawn (vertical scroll)
+public Daw.fit = 1;                // rows that fit at this height
+public Daw.zBox = 0;               // 1 the horizontal slider, 2 the vertical, 0 none
+public Daw.zDrag = 0;              // which slider a held pointer is moving
+public Daw.zX0 = 0;                // the sliders' box, filled by `dawScene`
+public Daw.zX1 = 0;
+public Daw.zY0 = 0;
+public Daw.zY1 = 0;
+public Daw.panX = -1;              // the pointer's x when a pane drag began, -1 none
+public Daw.panAt = 0;              // ... and the tick that was at its left edge
+public Daw.rowPan = -1;            // the pointer's y when a header drag began
+public Daw.rowPan0 = 1;            // ... and the row it started on
+// The chrome around the arrangement: a rail of buttons on the left, an event
+// list that slides in from the right. Both are *parts of the screen*, not modes:
+// the rail is always there (it is how a pointer gets out, opens the page or asks
+// for the list) and the list is hidden until it is asked for, because it is the
+// one panel a reader opens on purpose.
+public Daw.events = 0;             // 1 while the event list is on the right
+public Daw.evA = 0;                // 0..1: how far the list has slid in
+public Daw.evOn = 0;               // pixels of the stage it takes, from Daw.evA
+public Daw.evCh = 0;               // the channel the list shows, 0 = the first one that plays
+public Daw.t2 = 0;                 // the wall clock at the last signature, for the meters
+public Daw.pane = 1;               // 1 while the arrangement is on screen: on a
+                                   // narrow stage the list takes the pane's room
+// The playhead sprite's own counters. `drawn` against `Piano.paints` is the
+// whole point of that sprite: the cursor must move more often than the picture
+// under it is rebuilt, and a number is the only way to say so.
+public Piano.dawSig = "";          // the DAW state the canvas in front of the
+                                   // reader was drawn from; see `dawSig`
+public Play.n = 0;                 // loop passes
+public Play.drawn = 0;             // times the line was drawn
+public Daw.rail = 0;               // the rail button under the pointer, 0 none
+public Daw.railW = 34;             // the rail's width, in design pixels
+public Daw.evW = 300;              // the event list's
+public Daw.laneR = 470;            // where the clips end (the list moves it)
+public Daw.tip = 0;                // the button whose tip is showing
+public Daw.tipAt = 0;              // Sensing.timer() it first was
+public Daw.railN = 5;              // buttons in the rail
+public Daw.seek = 1;               // first row of Note.* still sounding
+public Daw.help = 0;               // 1 while the keys panel is up
+// Repaints of the dialog, which is the one thing a test can ask about it: a
+// modal that nothing drew leaves no other trace than a click that goes nowhere.
+public Daw.paints = 0;
+// ---- the dialog's entrance and exit ---------------------------------------
+// A modal that appears by *existing*, at full contrast, over a screen that is
+// still at full contrast, is a jolt: the eye cannot tell what changed and for a
+// frame it reads as a glitch. So the screen dims under it and the panel arrives
+// -- and both are a number here, advanced on the wall clock, not a frame count,
+// because a page repaints at its own rate and a picture at another.
+//
+// `anim` is the entrance (0 just asked, 1 settled) and `bye` the exit; an answer
+// is *deferred* to the end of the exit (`pend`), so a click on Yes is answered by
+// the dialog closing rather than by the panel vanishing mid-fade.
+public Daw.anim = 1;               // 0..1, the entrance
+public Daw.animAt = 0;             // Sensing.timer() the last step consumed
+public Daw.bye = 0;                // 0..1, the exit
+public Daw.pend = 0;               // 1 = No/cancel, 2 = Yes, waiting for the exit
+public Daw.steps = 0;              // frames the entrance took, for a test
+public Daw.dims = 0;               // times the dim was painted, for a test
+public Daw.animSec = 0.24;         // how long the entrance takes
+public Daw.byeSec = 0.13;          // ... and the exit
+// The face's own names for the twelve keys of an octave, for the event list and
+// the roll: a list, because `letter of` cannot be called on a literal.
+// ---- the Chinese face -------------------------------------------------------
+// `Cjk.chars` is baked in code-point order so the engine can binary-search it;
+// `Cjk.runs` holds each glyph's runs packed two symbols to a run, and is
+// unpacked into `Cjk.run` the first time a character is drawn. `Cjk.of` is the
+// cell -> first item map that unpacking fills, `Cjk.len` how many runs it found,
+// and `Cjk.end` how many runs are in the list so far.
+// The interface's own characters are the same glyphs baked again at `Ui.px`,
+// and they share this cell space: cells 1..`Cjk.n` are the fallback face and
+// `Cjk.n + 1 .. Cjk.n + Ui.n` are the interface one. One list of runs, one
+// decoder, one drawing loop -- and a title that falls back to the small face
+// costs no more than a menu label does.
+public Cjk.of = [];                // cell -> its first item in `run`, 0 = not yet
+public Cjk.len = [];               // cell -> how many runs it has
+public Cjk.run = [];               // the unpacked triples
+public Cjk.end = 0;                // runs in `run`, i.e. `run`'s length / 3
+// The digits a packed run is written in, in `indexOf`'s order.
+public Hex.digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+public Daw.hover = 0;              // the button under the pointer, 0 none
+public Daw.down = 0;               // the pointer's last state, for a click's edge
 public Set.glow = 1;               // brighten the note being heard
 public Set.keys = 1;               // draw the keyboard
-public Set.hud = 1;                // draw the HUD
+public Set.hud = 2;                // 0 off, 1 clock + FPS, 2 the full block
+                                   // (full by default: the block is what says
+                                   // whether the clock is keeping time)
 
 public np.d_pitch = 0;
 public np.d_note = 0;
@@ -221,8 +775,10 @@ public Hex.digits = ["0","1","2","3","4","5","6","7","8","9","A","B","C","D","E"
 
 // ---- the runtime loader --------------------------------------------------
 // A published project cannot open a file. So a song that is not compiled in
-// arrives as text: every green flag shows an input box, and what is pasted into
-// it is decoded and parsed. An empty box means "play the one that is built in".
+// arrives as text: "Load MIDI" on the menu opens an input box, and what is pasted
+// into it is decoded and parsed -- behind a load screen that says whether it
+// worked (`home.jsw`). An empty box keeps the song that is already loaded, which
+// on a fresh start is the one the build contains.
 //
 // The text is a MIDI file in **hex**, not Base64 -- `0` would compare equal to a
 // space, and `A` to `a`, so Base64's two cases would fold together (see
@@ -245,6 +801,18 @@ public Load.src = 1;
 // put the built-in back after a paste: the player cannot open a file, so this
 // text and the baked lists are the only two copies there are.
 public Load.error = 0;             // 0 ok, else which step gave up
+public Load.busy = 0;              // 1 while `onLoad` runs, for the load screen
+// How far the parse has got: 0 nothing, 1 the hex, 2 the events, 3 the tick
+// order and the voicing, 4 the name and size. The load screen shows these one at
+// a time, and no step is on screen for less than a quarter of a second -- so the
+// display may still be on step 1 when the work is done, which is what `Load.ms`
+// is for: the time the *work* took, not the time the animation took.
+public Load.stage = 0;
+public Load.t0 = 0;                // `daysSince2000` when the work started: the
+                                   // project timer stands still inside a frame,
+                                   // and the whole parse is one warp block
+public Load.ms = 0;                // and how long it took, in milliseconds
+public Load.none = 0;              // 1 when the box was left empty: a cancel
 public Load.text = "";             // what was typed into the box
 public Load.ask = 0;               // 1 while the box is up: the keys are its own
 public Load.pos = 1;               // the byte cursor
@@ -253,6 +821,10 @@ public Load.ppq = 480;             // ticks per beat, from the header
 public Load.scale = 1;             // 1/16-beat ticks per MIDI tick
 public Load.ticks = 0;
 public Load.notes = 0;
+// Note-ons with no note-off at all, which the loader holds to the end of the
+// song (see `arrange`). A file that reports a lot of these is truncated, and it
+// used to be silent in the middle of a chord that never ended.
+public Load.openNotes = 0;
 public Load.tempo = 120;           // the pasted song's own tempo
 public Load.errAt = 0;             // where the parse gave up, for a report
 public Load.name = "";             // the name or lyric the cursor is inside
@@ -264,8 +836,92 @@ public Load.data = [];             // the decoded bytes
 public Load.count = [];            // events per tick, for the sort
 public Load.at = [];               // where each tick's events start
 public Load.npos = [];             // voice id -> its row in Note.*
+public Load.cover = [];            // 128 keys: the farthest end a key is held to
+public Load.ctrk = [];             // ... and which channel is holding it
+// How much of a black MIDI the reader asked this player to drop, and the pass
+// that carries it out. The pass is *sliced*: a black MIDI is millions of rows and
+// the answer takes a second, so it runs `Load.chunk` rows a frame instead of one
+// warp block, which is the only way a percentage and an estimate can be shown.
+public Player.filterMode = 1;      // 0 keep everything, 1 decoration, 2 also the
+                                   // notes it can never sound -- asked per load
+public Load.needChoice = 0;        // 1 while the filter page is up
+public Load.pruneStage = 0;        // 1 decoration pass, 2 dry run, 3 rebuild, 0 idle
+public Load.pruneI = 0;            // the row the pass is on
+public Load.pruneBase = 0;         // rows the previous stage finished, for the bar
+public Load.pruneTotal = 0;        // rows the whole answer has to walk
+public Load.pruneDone = 0;         // ... and how many it has
+public Load.prunePct = 0;          // 0..100, for the page
+public Load.pruneEta = -1;         // seconds left, -1 while it cannot be said
+public Load.pruneT0 = 0;           // daysSince2000 when this stage started
+public Load.pruneSec = 0;          // seconds it has taken
+public Load.pruneChunk = 30000;    // rows a frame
+public Load.pruned = 0;            // rows the dry run removed
+public Load.dryLive = 0;           // voices the dry run has sounding
+public Load.dryNow = 0;            // the tick it has counted up to
+public Load.dryEnd = [];           // tick -> voices that end there
+// What a note is *coloured* by: the track, or the channel when the file has only
+// one track (`Load.hueChan`). The bar and the key that lights under it read this
+// through one rule, so the two cannot disagree.
+public Load.hueChan = 0;           // 1 when the channel is the hue, not the track
+public Load.hues = [];             // 128, which hues this song uses
+public Load.precalc = 0;           // 1 when the player let the pass filter the picture
+public Load.dropped = 0;           // rows the decoration pass took out
 public Load.prog = [];             // 16 channels, the current program
-public Load.pendV = [];            // (channel, note) -> the voice that owns it
+// Bank select, per channel: CC0 (the MSB) and CC32 (the LSB). A GM2 file
+// reaches its drum kits with CC0 = 120 and picks one with CC32, and a variation
+// bank with CC0 = 0 and CC32 = a bank number -- neither of which a program
+// change alone can say. `Load.page` is which page of the bank those two name,
+// `Load.perc` whether that page is the drum kits.
+public Load.msb = [];
+public Load.lsb = [];
+public Load.page = [];
+public Load.perc = [];
+// The loader's slot allocator: (sprite, slot) -> the tick it frees at and the
+// note it is sounding, sized `Song.bankSprites * 128`.
+public Load.slotEnd = [];
+public Load.slotNote = [];
+// Each (channel, note) owns a bounded ring of note-on rows, because a
+// retrigger can start a second note before the first one ends. `pendQ` holds
+// `pendK` slots per key, `pendH` is the first pending slot and `pendN` the
+// count. Only a handful of notes per key is ever pending, so this stays near
+// the voice pool instead of growing with the file -- a 15-million-note MIDI
+// must not cost one list entry per note-on *and* off.
+public Load.pendQ = [];            // (channel, note) x pendK -> a note-on row
+public Load.pendH = [];            // (channel, note) -> its first pending slot
+public Load.pendN = [];            // (channel, note) -> how many are pending
+// The sustain pedal, as the *parser* needs it: CC64 down holds every note of
+// that channel open past its own note-off, so a note's length is only known at
+// the pedal-up -- the converter does the same thing offline (`held` in
+// `tools/midi_to_fl2.py`) and without it a pasted song played every pedalled
+// note at its key length, which is a staccato piano. `holdRow` holds the rows
+// waiting for that pedal-up, `holdCh` the channel each one belongs to.
+public Load.sus = [];              // 16 channels, 1 while CC64 is down
+public Load.susNext = [];          // and the ones this tick lowered
+public Load.holdRow = [];          // rows whose note-off is waiting for it
+public Load.holdCh = [];           // and their channels, in step
+// ... and how long a hold may last. A pedal that is written down once and never
+// lifted -- a common slip in exported files (`AIR 鸟之诗` from aigei has CC64 =
+// 127 at tick 0 and no up event anywhere) -- otherwise holds every note of the
+// song until its last tick: 3,267 notes asked for an id at once, a 1,200-id pool
+// ran dry at tick 4,056 and the remaining 2,062 notes came out silent. A bar is
+// also where the *audio* ends: a voice is a clone that waits out its note, and
+// no wave in the bank is longer than two seconds, so a longer hold is a clone
+// and an id spent on silence.
+public Load.holdTicks = 64;        // four beats: the longest a pedal holds a note
+public Load.holdMin = -1;          // the earliest held row that can be due, -1 empty
+public Load.pendK = 64;            // slots per key: a black MIDI retriggers one
+                                   // key faster than a song ever does, and an
+                                   // entry pushed out of this ring takes its
+                                   // voice id with it, which is a leak the pool
+                                   // never gets back (Pi.mid exhausted 1200 ids
+                                   // in a minute at 8). Bounded by keys x this,
+                                   // not by the file.
+// How many notes each track carries, and whether that makes it a *line* -- a
+// melody, a bass, a counter-melody -- that must be heard in full, or a texture
+// that may be thinned to make room for one. A track is a line when it plays no
+// more than `Player.priNps` notes a second over the song's own length.
+public Load.trackN = [];           // tracks -> note count
+public Load.trackPri = [];         // tracks -> 1 when it is a line
 
 // The printable ASCII set, in code order, so a text byte can become a glyph:
 // cell `code - 31` is that character. A list rather than a string because
@@ -280,7 +936,6 @@ public Char.text = [
     "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
     "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "{", "|", "}", "~"
 ];
-public Load.pendA = [];            // and the buffer row that voice started at
 // the parse's own event buffer, in file order; the counting sort moves it
 public Load.ba = [];
 public Load.bk = [];
@@ -294,14 +949,17 @@ public Load.bs = [];
 public Load.bo = [];
 public Load.bm = [];
 public Load.free = [];             // voice ids not in use
-
 // ---- generated data ------------------------------------------------------
 // bank/ holds one sprite per GM family (sounds + the voice script);
 // song/ holds the FLDataV2 lists and Song.tempo / Song.pool.
 include "bank/synth.gm.jsw"
 include "bank/map.jsw"
 include "song/song.jsw"
-include "song/builtin.jsw"
+// `song/builtin.jsw` is no longer included: it held the built-in song as hex,
+// 255 KB of the five-megabyte budget, for one thing -- putting the built-in back
+// after a paste. The face that draws Chinese needed that room (a 20-pixel bake
+// instead of a 14-pixel one is what makes 言 and 语 legible), and a project
+// reload still starts on the built-in song, which is what the lists carry.
 
 // Order is thread order, and thread order is scheduling: the sequencer ends a
 // pass as soon as a block asks for a redraw, so any thread listed after the pen
@@ -312,6 +970,8 @@ include "song/builtin.jsw"
 include "core.jsw"
 include "loader.jsw"
 include "piano.jsw"
+include "credit.jsw"
+include "playhead.jsw"
 
 // The settings page and its terminal live inside class piano (they draw on its
 // pen layer) and the native sound path lives inside class core (where `dispatch`

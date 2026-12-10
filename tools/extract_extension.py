@@ -35,6 +35,9 @@ EXTENSIONS = {
     "lmscomments": ("Comments", "ext_Lily_CommentBlocks.js"),
     "lmsMoreEvents": ("MoreEvents", "ext_Lily_MoreEvents.js"),
     "gsaWebsocket": ("WebSocket", "ext_godslayerakp_ws.js"),
+    # Pen+ is fetched from the TurboWarp gallery like the rest; the namespace is
+    # the one `penplus_blocks.py` gives its names.
+    "penP": ("PenPlus", "ext_obviousAlexC_penPlus.js"),
 }
 
 _OPCODE_RE = re.compile(r"opcode:\s*[\"']([^\"']+)[\"']")

@@ -1887,6 +1887,698 @@
     ]
    ]
   },
+  "PenPlus": {
+   "members": [
+    [
+     "attribute",
+     {
+      "kind": "command",
+      "detail": "attribute(attributeName, pointID, shader, number)",
+      "doc": "setNumberAttributeInShader"
+     }
+    ],
+    [
+     "attributeVec2",
+     {
+      "kind": "command",
+      "detail": "attributeVec2(attributeName, pointID, shader, numberX, numberY)",
+      "doc": "setVec2AttributeInShader"
+     }
+    ],
+    [
+     "attributeVec3",
+     {
+      "kind": "command",
+      "detail": "attributeVec3(attributeName, pointID, shader, numberX, numberY, numberZ)",
+      "doc": "setVec3AttributeInShader"
+     }
+    ],
+    [
+     "attributeVec4",
+     {
+      "kind": "command",
+      "detail": "attributeVec4(attributeName, pointID, shader, numberX, numberY, numberZ, numberW)",
+      "doc": "setVec4AttributeInShader"
+     }
+    ],
+    [
+     "clearDepth",
+     {
+      "kind": "command",
+      "detail": "clearDepth()",
+      "doc": "clearDepth"
+     }
+    ],
+    [
+     "costumePixelGet",
+     {
+      "kind": "reporter",
+      "detail": "costumePixelGet(x, y, costume) → value",
+      "doc": "getpixelcolor"
+     }
+    ],
+    [
+     "costumePixelSet",
+     {
+      "kind": "command",
+      "detail": "costumePixelSet(x, y, color, costume)",
+      "doc": "setpixelcolor"
+     }
+    ],
+    [
+     "costumeSize",
+     {
+      "kind": "reporter",
+      "detail": "costumeSize(dimension, costume) → value",
+      "doc": "getDimensionOf"
+     }
+    ],
+    [
+     "costumeUri",
+     {
+      "kind": "reporter",
+      "detail": "costumeUri(costume) → value",
+      "doc": "getCostumeDataURI"
+     }
+    ],
+    [
+     "cubemap",
+     {
+      "kind": "command",
+      "detail": "cubemap(name, left, right, back, front, bottom, top)",
+      "doc": "createCubemap"
+     }
+    ],
+    [
+     "cubemapExists",
+     {
+      "kind": "reporter",
+      "detail": "cubemapExists(name) → value",
+      "doc": "doesCubemapexist"
+     }
+    ],
+    [
+     "cubemapRemove",
+     {
+      "kind": "command",
+      "detail": "cubemapRemove(name)",
+      "doc": "removeCubemapfromDURI"
+     }
+    ],
+    [
+     "cull",
+     {
+      "kind": "command",
+      "detail": "cull(direction)",
+      "doc": "setCullMode"
+     }
+    ],
+    [
+     "dot",
+     {
+      "kind": "command",
+      "detail": "dot(x, y)",
+      "doc": "drawDot"
+     }
+    ],
+    [
+     "filter",
+     {
+      "kind": "command",
+      "detail": "filter(filter)",
+      "doc": "setTriangleFilterMode"
+     }
+    ],
+    [
+     "hsvToRgb",
+     {
+      "kind": "reporter",
+      "detail": "hsvToRgb(H, S, V) → value",
+      "doc": "HSV2RGB"
+     }
+    ],
+    [
+     "imageAdd",
+     {
+      "kind": "command",
+      "detail": "imageAdd(dataURI, name)",
+      "doc": "addIMGfromDURI"
+     }
+    ],
+    [
+     "imageBlank",
+     {
+      "kind": "command",
+      "detail": "imageBlank(color, width, height, name)",
+      "doc": "addBlankIMG"
+     }
+    ],
+    [
+     "imageExists",
+     {
+      "kind": "reporter",
+      "detail": "imageExists(name) → value",
+      "doc": "doesIMGexist"
+     }
+    ],
+    [
+     "imageRemove",
+     {
+      "kind": "command",
+      "detail": "imageRemove(name)",
+      "doc": "removeIMGfromDURI"
+     }
+    ],
+    [
+     "imageWrap",
+     {
+      "kind": "command",
+      "detail": "imageWrap(clampMode)",
+      "doc": "setDURIclampmode"
+     }
+    ],
+    [
+     "isPenDown",
+     {
+      "kind": "reporter",
+      "detail": "isPenDown → value",
+      "doc": "isPenDown"
+     }
+    ],
+    [
+     "layerUri",
+     {
+      "kind": "reporter",
+      "detail": "layerUri → value",
+      "doc": "getPenRenderLayer"
+     }
+    ],
+    [
+     "libraryUri",
+     {
+      "kind": "reporter",
+      "detail": "libraryUri(costume) → value",
+      "doc": "getPenPlusCostumeURI"
+     }
+    ],
+    [
+     "line",
+     {
+      "kind": "command",
+      "detail": "line(x1, y1, x2, y2)",
+      "doc": "drawLine"
+     }
+    ],
+    [
+     "option",
+     {
+      "kind": "command",
+      "detail": "option(setting, value)",
+      "doc": "setAdvancedOptionValueTo"
+     }
+    ],
+    [
+     "penHsv",
+     {
+      "kind": "reporter",
+      "detail": "penHsv(HSV) → value",
+      "doc": "getPenHSV"
+     }
+    ],
+    [
+     "prefix",
+     {
+      "kind": "command",
+      "detail": "prefix(prefix, value)",
+      "doc": "setPrefix"
+     }
+    ],
+    [
+     "rgbToHex",
+     {
+      "kind": "reporter",
+      "detail": "rgbToHex(R, G, B) → value",
+      "doc": "RGB2HEX"
+     }
+    ],
+    [
+     "setting",
+     {
+      "kind": "command",
+      "detail": "setting(Setting, onOrOff)",
+      "doc": "turnAdvancedSettingOff"
+     }
+    ],
+    [
+     "shaders",
+     {
+      "kind": "command",
+      "detail": "shaders()",
+      "doc": "getAllShaders"
+     }
+    ],
+    [
+     "squareGet",
+     {
+      "kind": "reporter",
+      "detail": "squareGet(target) → value",
+      "doc": "getStampAttribute"
+     }
+    ],
+    [
+     "squareReset",
+     {
+      "kind": "command",
+      "detail": "squareReset()",
+      "doc": "resetSquareAttributes"
+     }
+    ],
+    [
+     "squareSet",
+     {
+      "kind": "command",
+      "detail": "squareSet(target, number)",
+      "doc": "setStampAttribute"
+     }
+    ],
+    [
+     "squareShader",
+     {
+      "kind": "command",
+      "detail": "squareShader(shader)",
+      "doc": "drawShaderSquare"
+     }
+    ],
+    [
+     "squareTint",
+     {
+      "kind": "command",
+      "detail": "squareTint(color)",
+      "doc": "tintSquare"
+     }
+    ],
+    [
+     "stampSprite",
+     {
+      "kind": "command",
+      "detail": "stampSprite(sprite)",
+      "doc": "stampSprite"
+     }
+    ],
+    [
+     "stampSquare",
+     {
+      "kind": "command",
+      "detail": "stampSquare()",
+      "doc": "squareDown"
+     }
+    ],
+    [
+     "stampSquareTextured",
+     {
+      "kind": "command",
+      "detail": "stampSquareTextured(tex)",
+      "doc": "squareTexDown"
+     }
+    ],
+    [
+     "target",
+     {
+      "kind": "command",
+      "detail": "target(name)",
+      "doc": "createRenderTexture"
+     }
+    ],
+    [
+     "targetClear",
+     {
+      "kind": "command",
+      "detail": "targetClear(name)",
+      "doc": "clearRenderTexture"
+     }
+    ],
+    [
+     "targetExists",
+     {
+      "kind": "reporter",
+      "detail": "targetExists(name) → value",
+      "doc": "doesRenderTextureExist"
+     }
+    ],
+    [
+     "targetOfSize",
+     {
+      "kind": "command",
+      "detail": "targetOfSize(name, width, height)",
+      "doc": "createRenderTextureOfSize"
+     }
+    ],
+    [
+     "targetRemove",
+     {
+      "kind": "command",
+      "detail": "targetRemove(name)",
+      "doc": "removeRenderTexture"
+     }
+    ],
+    [
+     "targetUse",
+     {
+      "kind": "command",
+      "detail": "targetUse(name)",
+      "doc": "targetRenderTexture"
+     }
+    ],
+    [
+     "targets",
+     {
+      "kind": "reporter",
+      "detail": "targets → value",
+      "doc": "getRenderTextures"
+     }
+    ],
+    [
+     "tri",
+     {
+      "kind": "command",
+      "detail": "tri(x1, y1, x2, y2, x3, y3)",
+      "doc": "drawSolidTri"
+     }
+    ],
+    [
+     "triDef",
+     {
+      "kind": "reporter",
+      "detail": "triDef(x1, y1, c1, x2, y2, c2, x3, y3, c3) → value",
+      "doc": "solidTriDef"
+     }
+    ],
+    [
+     "triDefEdit",
+     {
+      "kind": "reporter",
+      "detail": "triDefEdit(attribute, id, value, def) → value",
+      "doc": "editTriDef"
+     }
+    ],
+    [
+     "triDefTextured",
+     {
+      "kind": "reporter",
+      "detail": "triDefTextured(x1, y1, c1, x2, y2, c2, x3, y3, c3, u1, v1, u2, v2, u3, v3) → value",
+      "doc": "texTriDef"
+     }
+    ],
+    [
+     "triPointGet",
+     {
+      "kind": "reporter",
+      "detail": "triPointGet(point, attribute) → value",
+      "doc": "getTrianglePointAttribute"
+     }
+    ],
+    [
+     "triPointSet",
+     {
+      "kind": "command",
+      "detail": "triPointSet(point, attribute, value)",
+      "doc": "setTrianglePointAttribute"
+     }
+    ],
+    [
+     "triReset",
+     {
+      "kind": "command",
+      "detail": "triReset()",
+      "doc": "resetWholeTriangleAttributes"
+     }
+    ],
+    [
+     "triSet",
+     {
+      "kind": "command",
+      "detail": "triSet(wholeAttribute, value)",
+      "doc": "setWholeTrianglePointAttribute"
+     }
+    ],
+    [
+     "triShader",
+     {
+      "kind": "command",
+      "detail": "triShader(shader, x1, y1, x2, y2, x3, y3)",
+      "doc": "drawShaderTri"
+     }
+    ],
+    [
+     "triTextured",
+     {
+      "kind": "command",
+      "detail": "triTextured(x1, y1, x2, y2, x3, y3, tex)",
+      "doc": "drawTexTri"
+     }
+    ],
+    [
+     "triTint",
+     {
+      "kind": "command",
+      "detail": "triTint(color)",
+      "doc": "tintTri"
+     }
+    ],
+    [
+     "triTintPoint",
+     {
+      "kind": "command",
+      "detail": "triTintPoint(point, color)",
+      "doc": "tintTriPoint"
+     }
+    ],
+    [
+     "tris",
+     {
+      "kind": "command",
+      "detail": "tris(list)",
+      "doc": "renderSolidTrisFromList"
+     }
+    ],
+    [
+     "trisDrawn",
+     {
+      "kind": "reporter",
+      "detail": "trisDrawn → value",
+      "doc": "getTrianglesDrawn"
+     }
+    ],
+    [
+     "trisShader",
+     {
+      "kind": "command",
+      "detail": "trisShader(list, shader)",
+      "doc": "renderShaderTrisFromList"
+     }
+    ],
+    [
+     "trisTextured",
+     {
+      "kind": "command",
+      "detail": "trisTextured(list, tex)",
+      "doc": "renderTexturedTrisFromList"
+     }
+    ],
+    [
+     "uniform",
+     {
+      "kind": "command",
+      "detail": "uniform(uniformName, shader, number)",
+      "doc": "setNumberInShader"
+     }
+    ],
+    [
+     "uniformArray",
+     {
+      "kind": "command",
+      "detail": "uniformArray(item, uniformName, shader, number)",
+      "doc": "setArrayNumberInShader"
+     }
+    ],
+    [
+     "uniformArrayGet",
+     {
+      "kind": "reporter",
+      "detail": "uniformArrayGet(item, uniformName, shader) → value",
+      "doc": "getArrayNumberInShader"
+     }
+    ],
+    [
+     "uniformArrayVec2",
+     {
+      "kind": "command",
+      "detail": "uniformArrayVec2(item, uniformName, shader, numberX, numberY)",
+      "doc": "setArrayVec2InShader"
+     }
+    ],
+    [
+     "uniformArrayVec2Get",
+     {
+      "kind": "reporter",
+      "detail": "uniformArrayVec2Get(item, component, uniformName, shader) → value",
+      "doc": "getArrayVec2InShader"
+     }
+    ],
+    [
+     "uniformArrayVec3",
+     {
+      "kind": "command",
+      "detail": "uniformArrayVec3(item, uniformName, shader, numberX, numberY, numberZ)",
+      "doc": "setArrayVec3InShader"
+     }
+    ],
+    [
+     "uniformArrayVec3Get",
+     {
+      "kind": "reporter",
+      "detail": "uniformArrayVec3Get(item, component, uniformName, shader) → value",
+      "doc": "getArrayVec3InShader"
+     }
+    ],
+    [
+     "uniformArrayVec4",
+     {
+      "kind": "command",
+      "detail": "uniformArrayVec4(item, uniformName, shader, numberX, numberY, numberZ, numberW)",
+      "doc": "setArrayVec4InShader"
+     }
+    ],
+    [
+     "uniformArrayVec4Get",
+     {
+      "kind": "reporter",
+      "detail": "uniformArrayVec4Get(item, component, uniformName, shader) → value",
+      "doc": "getArrayVec4InShader"
+     }
+    ],
+    [
+     "uniformCubemap",
+     {
+      "kind": "command",
+      "detail": "uniformCubemap(uniformName, shader, cubemap)",
+      "doc": "setCubeInShader"
+     }
+    ],
+    [
+     "uniformCubemapGet",
+     {
+      "kind": "reporter",
+      "detail": "uniformCubemapGet(uniformName, shader) → value",
+      "doc": "getCubemapInShader"
+     }
+    ],
+    [
+     "uniformGet",
+     {
+      "kind": "reporter",
+      "detail": "uniformGet(uniformName, shader) → value",
+      "doc": "getNumberInShader"
+     }
+    ],
+    [
+     "uniformMatrix",
+     {
+      "kind": "command",
+      "detail": "uniformMatrix(uniformName, shader, list)",
+      "doc": "setMatrixInShader"
+     }
+    ],
+    [
+     "uniformMatrixArray",
+     {
+      "kind": "command",
+      "detail": "uniformMatrixArray(uniformName, shader, array)",
+      "doc": "setMatrixInShaderArray"
+     }
+    ],
+    [
+     "uniformMatrixGet",
+     {
+      "kind": "reporter",
+      "detail": "uniformMatrixGet(uniformName, shader) → value",
+      "doc": "getMatrixInShader"
+     }
+    ],
+    [
+     "uniformTexture",
+     {
+      "kind": "command",
+      "detail": "uniformTexture(uniformName, shader, texture)",
+      "doc": "setTextureInShader"
+     }
+    ],
+    [
+     "uniformTextureGet",
+     {
+      "kind": "reporter",
+      "detail": "uniformTextureGet(uniformName, shader) → value",
+      "doc": "getTextureInShader"
+     }
+    ],
+    [
+     "uniformVec2",
+     {
+      "kind": "command",
+      "detail": "uniformVec2(uniformName, shader, numberX, numberY)",
+      "doc": "setVec2InShader"
+     }
+    ],
+    [
+     "uniformVec2Get",
+     {
+      "kind": "reporter",
+      "detail": "uniformVec2Get(component, uniformName, shader) → value",
+      "doc": "getVec2InShader"
+     }
+    ],
+    [
+     "uniformVec3",
+     {
+      "kind": "command",
+      "detail": "uniformVec3(uniformName, shader, numberX, numberY, numberZ)",
+      "doc": "setVec3InShader"
+     }
+    ],
+    [
+     "uniformVec3Get",
+     {
+      "kind": "reporter",
+      "detail": "uniformVec3Get(component, uniformName, shader) → value",
+      "doc": "getVec3InShader"
+     }
+    ],
+    [
+     "uniformVec4",
+     {
+      "kind": "command",
+      "detail": "uniformVec4(uniformName, shader, numberX, numberY, numberZ, numberW)",
+      "doc": "setVec4InShader"
+     }
+    ],
+    [
+     "uniformVec4Get",
+     {
+      "kind": "reporter",
+      "detail": "uniformVec4Get(component, uniformName, shader) → value",
+      "doc": "getVec4InShader"
+     }
+    ],
+    [
+     "version",
+     {
+      "kind": "reporter",
+      "detail": "version → value",
+      "doc": "getPenPVersion"
+     }
+    ]
+   ]
+  },
   "Pointerlock": {
    "members": [
     [

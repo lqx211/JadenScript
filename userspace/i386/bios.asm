@@ -72,6 +72,15 @@ PIT_RATE        equ 11932           ; 1.193182 MHz / 100 Hz, the divisor a PC us
 CON_ATTR        equ 0x4F4          ; the attribute the console prints with
 BDA_BOOTDEV     equ 0x4FE          ; the device int 19h hands over to
 BDA_BOOTFORCE   equ 0x4FF          ; 1: a menu chose BDA_BOOTDEV, try only it
+; The boot attempt's own state lives here, in RAM, and not in the ROM's data
+; area -- where it was for one day and where it worked in the model and
+; nowhere else: the chipset answers a write inside 0xF0000..0xFFFFF by
+; dropping it (the ROM is read only, as a ROM is), so `bo_try_len` stayed
+; zero, int 19h's list looked empty, and POST printed "No bootable device"
+; without issuing a single ATA command.
+BDA_BOOTTRY     equ 0x604          ; up to three drive numbers, in order
+BDA_BOOTN       equ 0x607          ; ... and how many of them there are
+BDA_BOOTAT      equ 0x608          ; ... and which one it is on
 BDA_BOOTPTR     equ 0x4F8          ; offset:segment the boot sector is at
 CDDRIVE         equ 0x9F           ; the number every BIOS gives the CD-ROM
 CDBUF           equ 0x5000         ; one 2048-byte CD sector of scratch
@@ -2131,8 +2140,8 @@ int19:
     je      .from_cmos
     mov     byte [es:BDA_BOOTFORCE], 0     ; one choice, one use
     mov     al, [es:BDA_BOOTDEV]
-    mov     byte [cs:bo_try], al
-    mov     byte [cs:bo_try_len], 1
+    mov     [es:BDA_BOOTTRY], al
+    mov     byte [es:BDA_BOOTN], 1
     jmp     .list
 .from_cmos:
     mov     al, 0x2D
@@ -2142,21 +2151,21 @@ int19:
     mov     al, 3
 .order:
     mov     bl, al
-    mov     di, bo_try
-    call    boFill                  ; bo_try = the devices, bo_try_len = how many
+    mov     di, BDA_BOOTTRY
+    call    boFill                  ; BDA_BOOTTRY = the devices, BDA_BOOTN = how many
 .list:
-    mov     byte [cs:bo_at], 0       ; which attempt this is
+    mov     byte [es:BDA_BOOTAT], 0  ; which attempt this is
 .try:
     ; the index lives in the ROM, not in a register: the BIOS's own console
     ; routines are entitled to every register in the book, and a boot loop that
     ; kept its counter in one of them walked off the end of its own list and
     ; printed drive 0x42
-    mov     bl, [cs:bo_at]
+    mov     bl, [es:BDA_BOOTAT]
     xor     bh, bh                  ; bx is the index, and the high half is not
-    mov     al, [cs:bo_try_len]
+    mov     al, [es:BDA_BOOTN]
     cmp     bl, al
     jae     .fail
-    mov     al, [cs:bo_try + bx]
+    mov     al, [es:BDA_BOOTTRY + bx]
     cmp     al, CDDRIVE
     jne     .disk
     ; ---- the CD. The ISO in build/i386 is a hybrid: sector 0 is a disk's boot
@@ -2221,7 +2230,7 @@ int19:
     mov     dl, [es:BDA_BOOTDEV]
     jmp     far [es:BDA_BOOTPTR]
 .next:
-    inc     byte [cs:bo_at]
+    inc     byte [es:BDA_BOOTAT]
     jmp     .try
 .fail:
     pop     es
@@ -2250,23 +2259,23 @@ boFill:
     je      .cdfirst
     test    al, al
     jnz     .cthena
-    mov     byte [cs:di], 0x00      ; A: then C:
-    mov     byte [cs:di + 1], 0x80
-    mov     byte [cs:bo_try_len], 2
+    mov     byte [es:di], 0x00      ; A: then C:
+    mov     byte [es:di + 1], 0x80
+    mov     byte [es:BDA_BOOTN], 2
     jmp     .out
 .cthena:
-    mov     byte [cs:di], 0x80      ; C: then A:
-    mov     byte [cs:di + 1], 0x00
-    mov     byte [cs:bo_try_len], 2
+    mov     byte [es:di], 0x80      ; C: then A:
+    mov     byte [es:di + 1], 0x00
+    mov     byte [es:BDA_BOOTN], 2
     jmp     .out
 .conly:
-    mov     byte [cs:di], 0x80      ; C: only
-    mov     byte [cs:bo_try_len], 1
+    mov     byte [es:di], 0x80      ; C: only
+    mov     byte [es:BDA_BOOTN], 1
     jmp     .out
 .cdfirst:
-    mov     byte [cs:di], CDDRIVE   ; CD-ROM first
-    mov     byte [cs:di + 1], 0x80
-    mov     byte [cs:bo_try_len], 2
+    mov     byte [es:di], CDDRIVE   ; CD-ROM first
+    mov     byte [es:di + 1], 0x80
+    mov     byte [es:BDA_BOOTN], 2
 .out:
     pop     ax
     ret
@@ -2550,9 +2559,7 @@ msg_memxk:  db " MB extended", 13, 10, 0
 msg_memx0:  db "no extended memory", 13, 10, 0
 msg_video:  db "Video: ", 0
 msg_video_tail: db " text, attribute 0x07", 13, 10, 0
-bo_try:     times 3 db 0            ; the drives int 19h will try, in order
-bo_try_len: db 0                    ; ... and how many of them there are
-bo_at:      db 0                    ; ... and which one it is on
+
 msg_cores:  db "Cores: ", 0
 msg_smp:    db "SMP: ", 0
 msg_cores_online: db " core(s) online", 13, 10, 0

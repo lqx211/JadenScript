@@ -4,8 +4,9 @@
 // `userspace/{rv64,i386}/display.jsw` paint a grid of 8 x 16 cells -- a 15 row
 // glyph and a blank row -- out of the CP437 bitmap in `assets/lists/font.jsa`,
 // and this is that grid on the pen layer instead of in a video buffer (80 x 30
-// cells at scale 1 is 60 x 22 here, because the stage is 480 x 360 and not
-// 640 x 480). The glyphs are the same bytes, pre-decoded into horizontal runs by
+// cells at scale 1 is 60 x 22 at the 480 x 360 design size; the grid is measured
+// from whatever stage the player has now, not assumed). The glyphs are the same
+// bytes, pre-decoded into horizontal runs by
 // tools/font_runs.py, because the console walks 120 bits of a glyph box at run
 // time and a page of text cannot afford that. Added here: a cursor, an ink and a
 // paper colour, inverse video, a frame.
@@ -23,8 +24,8 @@
 // is a fine one-off and far too much once per frame.
 
 public Term.size = 1;            // glyph scale: 1 = 8 x 15, the console's own size
-public Term.cols = 60;           // cells across, from the stage size and the scale
-public Term.rows = 21;
+public Term.cols = 60;           // cells across, from the measured stage
+public Term.rows = 21;           // and down
 public Term.col = 0;             // the cursor, 0-based
 public Term.row = 0;
 public Term.ink = "#c8d2dc";
@@ -36,23 +37,28 @@ public Term.text = "";           // the string builder's result
  * six at eighteen. Seventeen is the compromise: five pixels of air, and the
  * stage still holds twenty-one rows on a 480 x 360 screen. */
 public Term.pitch = 17;          // pixels from one baseline to the next
+public Term.cells = 0;           // columns a string occupies, Chinese counted twice
 
 private _tX;
 private _tY;
 private _ti;
 
-// 480 x 360 of stage, cells of 8 x 16 pixels at scale 1.
+// The measured stage, cells of 8 x 16 pixels at scale 1. `Screen.ui` is the
+// smaller of the stage's two scales, so the grid stays square: a 1366 x 768
+// stage gets eighty columns by twenty-one rows, not a stretched font.
 private void termScale(size) { // warp
     Term.size = size;
-    Term.cols = Operators.math("floor", 480 / (8 * size));
-    Term.rows = Operators.math("floor", 360 / (Term.pitch * size));
+    Term.cols = Operators.math("floor", Screen.w / (8 * size));
+    Term.rows = Operators.math("floor", Screen.h / (Term.pitch * size));
 }
 
-// The glyph's top-left corner. A row is 16 x scale tall and the glyph fills 15
-// of it, which is the blank line the console leaves between rows.
+// The glyph's top-left corner, from the stage's own top-left. A row is 16 x
+// scale tall and the glyph fills 15 of it, which is the blank line the console
+// leaves between rows. Deriving the origin is what makes the page start at the
+// top-left of a resized stage instead of at the old -240, 180 corner.
 private void termAt(col, row) { // warp
-    _tX = -240 + col * 8 * Term.size;
-    _tY = 180 - 4 * Term.size - row * Term.pitch * Term.size;
+    _tX = Screen.w / -2 + col * 8 * Term.size;
+    _tY = Screen.h / 2 - 4 * Term.size - row * Term.pitch * Term.size;
 }
 
 private void termInk(ink) {
@@ -64,19 +70,53 @@ private void termCursor(col, row) {
     Term.row = row;
 }
 
-// The whole stage in one colour: six 60 px bands, y +180 down to -180. Thick
-// pen lines are how a pen layer fills -- there is no rectangle block.
-private void termFill(hex) { // warp
+// A horizontal band of colour between two stage y values, as pen strokes. A pen
+// dot of size `Infinity` would be one stroke, but the packaged player clamps it
+// to the extension's 1200 maximum (the stage comment that asks for
+// `miscLimits:false` is not carried into the packager), so on a large stage it
+// leaves the corners and the layer is never really cleared -- old notes and old
+// HUD text stay under the new frame. 64 px bands with 60 px spacing overlap by
+// four pixels and cover any stage; a 480 x 360 screen is six lines, a 960 x 720
+// one is thirteen.
+//
+// The band count follows the *area*, which is what lets the renderer clear the
+// scene and the HUD strip separately: the pen layer has no partial erase, so a
+// frame has to repaint everything it wants to keep -- and a HUD line is 1,500
+// strokes, seven times the whole 3D scene. Repainting it only when it changes
+// is the difference between a stutter and a picture.
+// The colour of the next stroke, and the alpha the pages fade on. Every stroke
+// this project draws sets its colour here, because `set pen color to` on a hex
+// string resets the pen's transparency to zero -- so a fade has to be re-applied
+// after the colour, every time, and one block that does both is the only way to
+// be sure it is. `Pte.alpha` is 0 outside a page's fade, and that costs one
+// comparison.
+private void penInk(hex) { // warp
     Pen.setPenColor(hex);
-    Pen.setPenSize(60);
-    _tY = 150;
-    repeat (6) {
-        Motion.setXY(-240, _tY);
-        Pen.penDown();
-        Motion.x = 240;
-        Pen.penUp();
-        _tY -= 60;
+    if (Pte.alpha > 0) {
+        Pen.setPenColorParamTo("transparency", Pte.alpha);
     }
+}
+
+private void fillRows(hex, top, bottom) { // warp
+    penInk(hex);
+    Pen.setPenSize(64);
+    // Half a band of overscan at the ends: the pen is a round dot, so a band's
+    // tips taper, and a stage whose own backdrop costume does not reach the edge
+    // -- a 480 x 360 costume on a 720 x 480 stage -- shows white wherever the
+    // fill stops short.
+    _tY = top - 32;
+    while (_tY >= bottom - 32) {
+        Motion.setXY(Screen.w / -2 - 32, _tY);
+        Pen.penDown();
+        Motion.x = Screen.w / 2 + 32;
+        Pen.penUp();
+        _tY += -60;
+    }
+}
+
+// The whole stage in one colour: a page of text, or a song that shows no HUD.
+private void termFill(hex) { // warp
+    fillRows(hex, Screen.h / 2, Screen.h / -2);
 }
 
 // Inverse video for one row: a bar behind the text.
@@ -93,7 +133,10 @@ private void termBar(col, row, cols, hex) { // warp
 private void termWrite(message) { // warp
     termAt(Term.col, Term.row);
     text(message, _tX, _tY, Term.ink, Term.size);
-    Term.col += Operators.length(message);
+    // The cells drawn, not the characters in the string: a "^" is a case marker
+    // and takes no cell, so counting characters put the next field one column
+    // too far for every acronym on the row.
+    Term.col += Piano.textCells;
 }
 
 private void termWriteAt(col, row, message) { // warp
@@ -112,12 +155,32 @@ private void termRepeat(ch, n) {
     }
 }
 
-// `s` with spaces appended until it is n characters wide, into Term.text. Every
+// How many columns a string takes: a Chinese character is two of the eight-pixel
+// cells the cell face draws in, which is also how wide the page face draws it.
+// Without this a translated label padded to twenty *characters* overruns the
+// value column by ten cells and the page stops being a table.
+private void termCellsOf(s) { // warp
+    Term.cells = 0;
+    _ti = 0;
+    while (_ti < Operators.length(s)) {
+        _ti += 1;
+        Term.cells += 1;
+        _ptCh = Operators.letterOf(_ti, s);
+        pteCjk();
+        if (_ptC > 0) {
+            Term.cells += 1;
+        }
+    }
+}
+
+// `s` with spaces appended until it is n *columns* wide, into Term.text. Every
 // column in a page is built with this, so a field cannot shift a frame.
 private void termPad(s, n) {
     Term.text = s;
-    while (Operators.length(Term.text) < n) {
+    termCellsOf(s);
+    while (Term.cells < n) {
         Term.text = join(Term.text, " ");
+        Term.cells += 1;
     }
 }
 
@@ -125,8 +188,10 @@ private void termPad(s, n) {
 // their units do, and a field that grows by a digit must not move the frame.
 private void termRight(s, n) {
     Term.text = s;
-    while (Operators.length(Term.text) < n) {
+    termCellsOf(s);
+    while (Term.cells < n) {
         Term.text = join(" ", Term.text);
+        Term.cells += 1;
     }
 }
 

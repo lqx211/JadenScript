@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Bake a TrueType face into pen-run tables the player can draw.
+
+A pen layer cannot draw a font: it can only draw lines. So a glyph becomes the
+horizontal runs of its 1-bit bitmap -- one stroke a row -- and a *string* becomes
+the sum of its glyphs' advance widths, which is what makes a proportional face
+worth the trouble over the console's fixed 8 x 15 cells: "Settings" is 42 px of
+Roboto 11 where a cell grid would spend 64.
+
+The output is three parallel lists, the same shape `assets/lists/Font.*.jsa` uses
+for the console font:
+
+    Pte.chars   the glyph, one character per entry
+    Pte.start   where its runs begin in `Pte.runs` (a sentinel closes the last)
+    Pte.runs    flat triples (x, y, length) in font pixels, y down from the
+                ascent line
+    Pte.wid     the advance width in font pixels, in quarter-pixel steps
+
+and a module that imports them with the two numbers the renderer needs: the
+size the tables were baked at, and how far the ascent line sits above the
+baseline.
+
+Rasterising a commercial face is fine for a face licensed for redistribution;
+Roboto is Apache-2.0 and its licence travels with it (`tools/fonts/`). A face
+that may not be redistributed must not be baked -- the table *is* the font, in a
+form that cannot be un-baked.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+#: The printable ASCII set, plus the handful of marks a UI of this kind wants.
+#: A glyph the face does not have is skipped, and the renderer falls back to a
+#: space for it, so the set only has to be *mostly* covered.
+DEFAULT_CHARS = "".join(chr(c) for c in range(32, 127)) + "·▶◀●○▲▼✓×→←↑↓–…"
+
+
+def runs_of(mask, width: int, height: int, threshold: int = 128) -> list[tuple[int, int, int]]:
+    """One horizontal run per stretch of set pixels, row by row."""
+    runs: list[tuple[int, int, int]] = []
+    for y in range(height):
+        x = 0
+        while x < width:
+            if mask[y * width + x] >= threshold:
+                start = x
+                while x < width and mask[y * width + x] >= threshold:
+                    x += 1
+                runs.append((start, y, x - start))
+            else:
+                x += 1
+    return runs
+
+
+def bake(font_path: Path, size: int, chars: str, out: Path, family: str,
+         module_path: Path | None = None, em: int = 0) -> dict:
+    from PIL import Image, ImageDraw, ImageFont
+
+    face = ImageFont.truetype(str(font_path), size)
+    ascent, descent = face.getmetrics()
+    height = ascent + descent
+    # A box wide enough for the widest glyph, with a pixel of air either side so a
+    # left overhang (a "j") is not clipped: the mask is drawn at the pen position
+    # and the runs keep whatever bearing the face gives them.
+    widest = max(int(face.getlength(ch)) for ch in chars) + 8
+
+    baked_chars: list[str] = []
+    start: list[int] = []
+    flat: list[tuple[int, int, int]] = []
+    widths: list[float] = []
+    for ch in chars:
+        image = Image.new("L", (widest, height), 0)
+        ImageDraw.Draw(image).text((0, 0), ch, font=face, fill=255)
+        runs = runs_of(image.tobytes(), widest, height)
+        # A glyph the face does not have still takes an entry: the table is
+        # indexed by `indexOf`, and Scratch's `item # of` compares without case,
+        # so "A" and "a" have to sit exactly 32 entries apart -- 32 places, not
+        # 32 *glyphs present*. A hole would put every later letter off by one and
+        # a lowercase glyph on its neighbour's advance.
+        baked_chars.append(ch)
+        # Flat-list *items*, not runs: `Pte.runs` is one long list of x, y, length
+        # triples, so a glyph's first item is three times its run number. The
+        # renderer reads the three with `get(i)`, `get(i + 1)`, `get(i + 2)`.
+        start.append(len(flat) * 3 + 1)   # 1-based, the way every list here is
+        flat.extend(runs)
+        # Quarter-pixel advances: a proportional face is not on the pixel grid,
+        # and rounding to whole pixels makes a word of narrow letters (a run of
+        # "l" and "i") visibly loose.
+        width = face.getlength(ch)
+        widths.append(round((width if width > 0 else face.getlength(" ")) * 4) / 4)
+    start.append(len(flat) * 3 + 1)       # the sentinel the renderer stops on
+
+    out.mkdir(parents=True, exist_ok=True)
+    flat_list = [value for run in flat for value in run]
+    for name, values in (("Pte.chars", baked_chars), ("Pte.start", start),
+                         ("Pte.runs", flat_list), ("Pte.wid", widths)):
+        (out / f"{name}.jsa").write_text(json.dumps(values, separators=(",", ":")),
+                                         encoding="utf-8")
+
+    # The tables are *imported* by the sprite that draws with them, at its own
+    # top level: an import inside a class body is compiled but never attached to
+    # the sprite, so the lists arrive empty and every string draws as nothing.
+    module = "\n".join([
+        "// Generated by tools/font_bake.py -- do not edit.",
+        "//",
+        f"// {family}, {size} px. Apache-2.0: the licence text is in",
+        "// `tools/fonts/`, and the baked table ships with the project.",
+        "//",
+        "// `piano.jsw` imports `assets/lists/Pte.*.jsa` beside this include;",
+        "// only the face's own numbers live here.",
+        "",
+        f"public Pte.px = {size};",
+        f"public Pte.em = {em or size};",
+        f"public Pte.ascent = {ascent};",
+        f"public Pte.line = {ascent + descent};",
+        "",
+    ])
+    (module_path or (out.parent / "pte.tables.jsw")).write_text(module, encoding="utf-8")
+    return {"glyphs": len(baked_chars), "runs": len(flat), "size": size,
+            "ascent": ascent, "descent": descent}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--font", required=True, type=Path,
+                        help="the TrueType face to bake (must be licensed for redistribution)")
+    parser.add_argument("--size", type=int, default=11, help="pixel size to bake (default 11)")
+    parser.add_argument("--em", type=int, default=0,
+                        help="the design size a caller's scale of 1.0 means "
+                             "(default: --size, i.e. one baked pixel is one design pixel)")
+    parser.add_argument("--out", default="userspace/np5/assets/lists", type=Path,
+                        help="where the .jsa tables go (default userspace/np5/assets/lists)")
+    parser.add_argument("--chars", default=DEFAULT_CHARS, help="the character set to bake")
+    parser.add_argument("--family", default=None, help="name for the generated comment")
+    parser.add_argument("--module", default=None, type=Path,
+                        help="where the generated module goes (default: beside --out)")
+    args = parser.parse_args()
+
+    family = args.family or args.font.stem
+    info = bake(args.font, args.size, args.chars, args.out, family, args.module, args.em)
+    print(f"  {family} at {info['size']} px: {info['glyphs']} glyphs, "
+          f"{info['runs']} runs, ascent {info['ascent']} + descent {info['descent']}")
+    print(f"  -> {args.out}/Pte.*.jsa and {args.module or (args.out.parent / 'pte.tables.jsw')}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

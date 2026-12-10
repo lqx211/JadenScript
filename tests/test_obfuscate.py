@@ -70,6 +70,11 @@ def block_dicts(data):
                 yield block
 
 
+def opcodes_of(data):
+    """The multiset of opcodes in a built project, as a sorted list."""
+    return sorted(block["opcode"] for block in block_dicts(data))
+
+
 def proccodes(data):
     for block in block_dicts(data):
         mutation = block.get("mutation") or {}
@@ -719,13 +724,50 @@ class a {
                    if isinstance(b, dict) and b["opcode"] == "event_whenflagclicked")
         self.assertNotEqual(sprite["blocks"][hat["next"]]["opcode"], "procedures_call")
 
-    def test_the_old_feature_name_still_works(self):
-        old = SOURCE.replace("doObfuscation", "hideObjectNames")
-        parser = Parser(tokenize(old))
+    def test_hide_object_names_renames_and_changes_nothing_else(self):
+        """`hideObjectNames` is the rename half on its own.
+
+        Names go -- variables, lists, custom blocks, broadcasts and sprites --
+        and nothing else does: no decoys, no string pool, no integer constant,
+        no state machine, so every literal stays in the slot it was written in
+        and the block set is the plain build's.
+        """
+        source = SOURCE.replace("doObfuscation", "hideObjectNames")
+        parser = Parser(tokenize(source))
         parser.parse()
-        self.assertTrue([d for d in parser.diagnostics if "I0002" in d], parser.diagnostics)
-        _, _, data = build(old)
-        self.assertEqual(data["targets"][1]["name"], self.data["targets"][1]["name"])
+        self.assertFalse([d for d in parser.diagnostics if "I0002" in d],
+                         "hideObjectNames is a switch of its own, not an alias")
+        _, project, data = build(source)
+
+        # The names are hidden, exactly as the heavy pass hides them.
+        self.assertEqual(data["targets"][0]["name"], "Stage")
+        self.assertRegex(data["targets"][1]["name"], r"^s\d+$")
+        for target in data["targets"]:
+            for entry in target["variables"].values():
+                self.assertTrue(COUNTED_VAR.match(entry[0]), entry[0])
+            for entry in target["lists"].values():
+                self.assertTrue(COUNTED_VAR.match(entry[0]), entry[0])
+        messages = [block["fields"]["BROADCAST_OPTION"][0]
+                    for block in block_dicts(data)
+                    if (block.get("fields") or {}).get("BROADCAST_OPTION")]
+        self.assertTrue(messages, "the source broadcasts")
+        for name in messages:
+            self.assertTrue(COUNTED_MESSAGE.match(name), name)
+
+        # ...and nothing else moved: the same blocks, and no list was added to
+        # hold the text.
+        _, plain_project, plain = build(
+            SOURCE.replace("#enable_feature<doObfuscation>;", ""))
+        self.assertEqual(opcodes_of(data), opcodes_of(plain))
+        self.assertEqual(len(data["targets"][0]["lists"]),
+                         len(plain["targets"][0]["lists"]))
+        self.assertEqual(len(data["targets"][0]["variables"]),
+                         len(plain["targets"][0]["variables"]))
+        # No state machine: the hat still calls, it does not test a state.
+        sprite = data["targets"][1]
+        hat = next(b for b in sprite["blocks"].values()
+                   if isinstance(b, dict) and b["opcode"] == "event_whenflagclicked")
+        self.assertNotEqual(sprite["blocks"][hat["next"]]["opcode"], "control_if")
 
     def test_without_the_feature_nothing_is_hidden(self):
         _, _, data = build(SOURCE.replace("#enable_feature<doObfuscation>;", ""))

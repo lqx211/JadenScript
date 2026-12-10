@@ -10,13 +10,65 @@
 // and then freezes. Warp belongs on bounded work that must finish atomically --
 // loading, parsing -- never on a loop that is supposed to stay in real time.
 class core {
+    // The metronome's two clicks, from NP4's own set: the accent is the higher
+    // of the two. They live here because this sprite owns the clock and has no
+    // other sounds, so a click can never fight a note for a player.
+    import "assets/metronome-accent.wav" as "MetronomeAccent";
+    import "assets/metronome-beat.wav" as "MetronomeBeat";
     private _k;
     private _v;
     private _sp;
     private _now;
     private _n;
+    private _cap;                      // voices this note may use, see `dispatch`
+    private _ok;                       // 0 when black mode ruled the note out
+    private _pri;                      // 1 when this row belongs to a line
+    private _filt;                     // this row's verdict from the loader
+    private _fl;                       // ... read inside `dispatch`
+    private _hue;                      // the hue a note's key is lit with
+    private _kind;                     // and its event kind
+    private _beat;                     // which beat of the song the click is on
+    private _q;                        // ticks in a bar, for `prepare`'s end tick
+    private _again;                    // 1 while REPEAT has another pass to play
+    private _tg;                       // a seek's destination, clamped
 
-        private void dispatch(i) {
+        // One click a beat, accented on the first beat of the bar. `Tick.tick` is
+    // the musical time already (a tick is 1/16 beat), so the click lands on the
+    // beat however the tempo moves and after a seek -- a counter kept in the
+    // loop would drift with every stall.
+    private void metronome() {
+        if (Player.metronome == 0) {
+            return;
+        }
+        if (Tick.tick % 16 != 0) {
+            return;
+        }
+        _beat = Tick.tick / 16;
+        if (_beat % Player.beatsPerBar == 0) {
+            Sound.setVolume(Player.metroGain);
+            Sound.playSound("MetronomeAccent");
+        } else {
+            Sound.setVolume(Player.metroGain * 0.7);
+            Sound.playSound("MetronomeBeat");
+        }
+    }
+
+    private void dispatch(i) {
+        // A repeated placement -- the same key, on the same tick, as a note
+        // that is already there -- is the same pixels and the same sound, so
+        // the event is skipped whole: the key cannot light twice and the note
+        // count cannot inflate. `arrange` marks them (EvFilt 1) instead of
+        // removing them, because the *score* keeps every note it parsed; only
+        // the performance drops this one. Every other skip is decided in
+        // `dispatchDue`, before this is called at all.
+        // ... and a row pre-calculate removed (3) is the same answer for a
+        // different reason: it is not part of this performance at all.
+        if (Player.EvFilt.length() >= i) {
+            _fl = Player.EvFilt.get(i) + 0;
+            if (_fl == 1 || _fl == 3 || _fl == 4) {
+                return;
+            }
+        }
         _k = Player.EvKind.get(i);
         if (_k == 0) {
             // The key is lit until the note's own end, not until a note-off
@@ -27,7 +79,16 @@ class core {
             // while the clock is behind it, so a skipped note-off cannot stick.
             // Overlapping notes on one key keep the later end, and the lit-key
             // fade runs off the note's own span.
-            Piano.hue.set(Player.EvA.get(i) + 1, Player.EvTrk.get(i) + 1);
+            // The hue this note's *bar* is drawn with (`Note.trk`, built by the
+            // same rule in `notes`), so the light under it and the rectangle
+            // above it are one colour. They used to be the track here and the
+            // channel there, and a file whose tracks and channels disagree lit
+            // an orange key under a red note.
+            _hue = Player.EvTrk.get(i) + 0;
+            if (Load.hueChan == 1) {
+                _hue = Player.EvChan.get(i) + 0;
+            }
+            Piano.hue.set(Player.EvA.get(i) + 1, _hue + 1);
             // The end is the note's own tick plus its length, not "now plus
             // length": a note dispatched a tick late -- the first tick of a song
             // is tick 1, and a dense passage can lag more -- must still go dark
@@ -43,6 +104,10 @@ class core {
             }
             Piano.end.set(Player.EvA.get(i) + 1, _n);
             Piano.len.set(Player.EvA.get(i) + 1, Player.EvLen.get(i));
+            // Charged to the frame's note budget, because the clone budget below
+            // is work the frame really does. A note the *plan* dropped never gets
+            // here -- it returns above -- which is exactly what keeps a dense
+            // file's two million skips out of this budget.
             Player.notesPlayed += 1;
             Tick.notes += 1;
             // Every note is played. There used to be a filter here -- scratch
@@ -66,7 +131,67 @@ class core {
             //
             // The clone counts itself (its first block runs inside this one), so
             // `Player.voices` is exact even when the platform refuses a clone.
-            if (Player.voices < Player.maxVoices) {
+            //
+            // A row with voice -1 is visual only: the loader emitted it for a
+            // note it could not give a voice (the pool was empty at that point,
+            // or the bank has no sample for it). It still lights the key and
+            // stays in the note table, but there is no clone to make and no
+            // note-off to deliver.
+            // BLACK MIDI mode does not change *where* a note is played from --
+            // SOUND MODE still chooses the sample bank or the music extension --
+            // it changes what the player is allowed to spend on it. Two things:
+            //
+            //   * the pitch is checked before anything is spawned: a note the
+            //     bank has no sample for is counted and dropped rather than
+            //     transposed thirty semitones into a chirp (`Player.blackLo` /
+            //     `blackHi` -- the whole MIDI range by default, because the
+            //     bank's own mapping answers for every key).
+            //   * the voice budget is `Player.blackVoices` instead of the 1200
+            //     the bank can carry, so the audio thread mixes a few dozen
+            //     players rather than several hundred -- and a *texture* (a
+            //     track that plays more than `Player.priNps` notes a second)
+            //     may not use `Player.blackReserve` of those, so a melody that
+            //     arrives under a wall of accompaniment still gets a voice.
+            //     That reserve is the whole difference between playing a dense
+            //     file and playing its tune: the budget used to be handed out
+            //     in file order, which gave every voice to the first track and
+            //     none to the last.
+            _cap = Player.maxVoices;
+            _ok = 1;
+            if (Player.black == 1) {
+                _n = Player.EvA.get(i);
+                if (_n < Player.blackLo || _n > Player.blackHi) {
+                    _ok = 0;
+                } else {
+                    if (Player.blackVoices < _cap) {
+                        _cap = Player.blackVoices;
+                    }
+                    // No table means a baked song, which was voiced before any
+                    // of this existed: every note in it is a line by default,
+                    // never a texture that may be starved.
+                    _pri = 1;
+                    if (Load.trackPri.length() > 0) {
+                        _k = Player.EvTrk.get(i) + 0;
+                        if (_k < 1) {
+                            _k = 1;
+                        }
+                        if (_k > Load.trackPri.length()) {
+                            _k = Load.trackPri.length();
+                        }
+                        _pri = Load.trackPri.get(_k) + 0;
+                    }
+                    if (_pri == 0) {
+                        _cap = _cap - Player.blackReserve;
+                    }
+                }
+            }
+            if (_ok == 0) {
+                Player.skipped += 1;
+                Player.skipRange += 1;
+            } elif (Player.EvVoice.get(i) < 0) {
+                Player.skipped += 1;
+                Player.skipVoice += 1;
+            } elif (Player.voices < _cap) {
                 Player.startEv = i;
                 _sp = Player.EvSprite.get(i);
                 if (_sp == 0) {
@@ -85,36 +210,81 @@ class core {
                     Control.createClone("synth.gm.g");
                 } elif (_sp == 7) {
                     Control.createClone("synth.gm.h");
-                } else {
-                    Control.createClone("synth.piano");
+                } elif (_sp == 8) {
+                    Control.createClone("synth.gm.p");
+                } elif (_sp == 9) {
+                    Control.createClone("synth.gm.i");
+                } elif (_sp == 10) {
+                    Control.createClone("synth.gm.j");
+                } elif (_sp == 11) {
+                    Control.createClone("synth.gm.k");
+                } elif (_sp == 12) {
+                    Control.createClone("synth.gm.l");
                 }
+                // The bank is nine sprites today: the eight GM families plus the
+                // borrowed concert piano on `synth.gm.p` (see the Makefile), and
+                // three names past it so a bank that grows a family does not go
+                // silent -- `_sp` is an index into `Song.bankSprites`
+                // (bank/map.jsw), and a menu block takes a literal, so a tenth
+                // family is one branch here and nothing else. A clone of a sprite
+                // that does not exist is a silent no-op that would also leave
+                // `Mix.active` counting a note nobody plays.
                 // Counted where the voice is actually made, not where the event
                 // is read: a note dropped at the clone budget never sounds, so
                 // it must not sit in this channel's column for ever.
                 Mix.active.set(Player.EvChan.get(i) + 1, Mix.active.get(Player.EvChan.get(i) + 1) + 1);
             } else {
                 Player.skipped += 1;
+                Player.skipCap += 1;
             }
         } elif (_k == 1) {
             // The light is not touched here: it is the score's, not the event's
             // (see the note-on above), so a note-off that arrives while another
             // note on the same key is still running must not darken it.
-            _v = Player.EvVoice.get(i) + 1;
-            // The sustain pedal is a promise that the note keeps sounding after
-            // its key comes up. The converter expands the pedal into longer
-            // notes when a song is baked in, but nothing can be expanded at run
-            // time -- so a pasted song's pedal is applied here instead: the note
-            // is remembered and released when the pedal does.
-            _ch = Player.EvChan.get(i) + 1;
-            if (Mix.pedal.get(_ch) == 1) {
-                // Held open by the pedal. In DEFAULT mode `_v` is a pool slot, so
-                // the pedal-up can find the voice that is actually sounding it.
-                Pedal.voice.add(_v);
-                Pedal.chan.add(_ch);
-            } else {
-                Voice.off.set(_v, Voice.off.get(_v) + 1);
-                if (Mix.active.get(_ch) > 0) {
-                    Mix.active.set(_ch, Mix.active.get(_ch) - 1);
+            //
+            // A visual-only note (voice -1) never got a clone, so there is no
+            // voice to release and no channel column holding it.
+            if (Player.EvVoice.get(i) >= 0) {
+                _v = Player.EvVoice.get(i) + 1;
+                // The sustain pedal is a promise that the note keeps sounding
+                // after its key comes up, and both paths already keep it in the
+                // *length*: `tools/midi_to_fl2.py` expands it when a song is
+                // baked, `loader.jsw` does the same when one is pasted (a held
+                // row gets its length at the pedal-up, or at `Load.holdTicks`).
+                // So a note-off under the pedal has nothing left to do here but
+                // leave the sound alone.
+                _ch = Player.EvChan.get(i) + 1;
+                if (Mix.pedal.get(_ch) == 1) {
+                    // Held open by the pedal: the sound must not stop here, so
+                    // the voice is not bumped -- the note runs to its own end,
+                    // which the loader already stretched to the pedal-up (or to
+                    // `Load.holdTicks` when the pedal is never written up).
+                    //
+                    // It used to be parked in a list for the pedal-up to release
+                    // instead, from before the pedal was expanded into a length.
+                    // With the length in place that list only grew: a file whose
+                    // pedal is never lifted filled it with every note of the song
+                    // and never drained it -- and it could only ever *shorten* a
+                    // note (a pedal-up bumping `Voice.off`), never extend one.
+                    // The channel's column still has to come down, or the debug
+                    // page shows polyphony climbing for the whole song.
+                    if (Mix.active.get(_ch) > 0) {
+                        Mix.active.set(_ch, Mix.active.get(_ch) - 1);
+                    }
+                } else {
+                    // A drum is not released, it decays: its note-off is where
+                    // the key came up, not where the sound ends, and bumping the
+                    // voice here cut every hit at the file's note length -- a
+                    // kick to 70 ms, which is heard as a click, a crash to a
+                    // closed hat. The voice is left to run for its own audio
+                    // (`voice.inc.jsw` waits `VoiceSecs` for a percussive note),
+                    // and it still stops on a stolen voice or a new song.
+                    if (Mix.perc.get(_ch) == 0) {
+                        Voice.off.set(_v, Voice.off.get(_v) + 1);
+                    }
+                    if (Mix.active.get(_ch) > 0) {
+                        Mix.active.set(_ch, Mix.active.get(_ch) - 1);
+                    }
                 }
             }
         } elif (_k == 2) {
@@ -124,14 +294,23 @@ class core {
             // the instrument before each note.
             Mix.prog.set(Player.EvChan.get(i) + 1, Player.EvA.get(i));
         } elif (_k == 3) {
-            Mix.bend.set(Player.EvChan.get(i) + 1, Player.EvA.get(i) / 8192 * Player.bendRange * 10);
-            Mix.epoch += 1;
+            // A locked control is the reader's: the wheel, the fader and the pan
+            // pot all arrive here, and a lock on any of them is a `no` -- the
+            // song keeps playing, it just stops mixing that part.
+            if (Operators.math("floor", Mix.lock.get(Player.EvChan.get(i) + 1) / 2) % 2 == 0) {
+                Mix.bend.set(Player.EvChan.get(i) + 1, Player.EvA.get(i) / 8192 * Player.bendRange * 10);
+                Mix.epoch += 1;
+            }
         } elif (_k == 4) {
-            Mix.vol.set(Player.EvChan.get(i) + 1, Player.EvA.get(i));
-            Mix.epoch += 1;
+            if (Operators.math("floor", Mix.lock.get(Player.EvChan.get(i) + 1) / 4) % 2 == 0) {
+                Mix.vol.set(Player.EvChan.get(i) + 1, Player.EvA.get(i));
+                Mix.epoch += 1;
+            }
         } elif (_k == 5) {
-            Mix.pan.set(Player.EvChan.get(i) + 1, Player.EvA.get(i) / 127 * 200 - 100);
-            Mix.epoch += 1;
+            if (Operators.math("floor", Mix.lock.get(Player.EvChan.get(i) + 1) / 1) % 2 == 0) {
+                Mix.pan.set(Player.EvChan.get(i) + 1, Player.EvA.get(i) - 64);
+                Mix.epoch += 1;
+            }
         } elif (_k == 7) {
             _ch = Player.EvChan.get(i) + 1;
             if (Player.EvA.get(i) >= 64) {
@@ -141,8 +320,10 @@ class core {
                 }
             } else {
                 if (Mix.pedal.get(_ch) == 1) {
+                    // Nothing to release here: the pedal is already part of every
+                    // held note's length, so each one stops where the loader put
+                    // its end (see the note-off branch below).
                     Mix.pedal.set(_ch, 0);
-                    pedalUp(_ch);
                     Mix.epoch += 1;
                 }
             }
@@ -155,38 +336,61 @@ class core {
         } elif (_k == 9) {
             Mix.expr.set(Player.EvChan.get(i) + 1, Player.EvA.get(i));
             Mix.epoch += 1;
+        } elif (_k == 10 || _k == 11) {
+            // Bank select. The sample path has already resolved it (`arrange`
+            // picks the page of the bank a note sounds from); this is the same
+            // pair for the debug page and for anything that asks. CC0 = 120 is
+            // GM2's way of saying "percussion on this channel", which channel
+            // 10 only says by convention.
+            _ch = Player.EvChan.get(i) + 1;
+            if (_k == 10) {
+                Mix.bankMsb.set(_ch, Player.EvA.get(i));
+                // 120 is GM2's percussion bank and 126/127 are XG's. Channel
+                // 10 is percussion even when the bank select says otherwise:
+                // a GM file's reset writes CC0 = 0 to every channel.
+                if (Player.EvA.get(i) >= 120 || _ch == 10) {
+                    Mix.perc.set(_ch, 1);
+                } else {
+                    Mix.perc.set(_ch, 0);
+                }
+            } else {
+                Mix.bankLsb.set(_ch, Player.EvA.get(i));
+            }
+            Mix.epoch += 1;
         } elif (_k == 6) {
             Player.midiSpeed = Player.EvA.get(i);
             Music.setTempo(Player.midiSpeed);
             // Every tempo change moves the tick; deriving it from Tick.rest,
             // which is in beats, keeps the two from drifting apart.
-            Tick.seconds = Tick.rest * 60 / Player.midiSpeed;
+            tickLength();
         }
     }
 
-    // Every note the pedal is holding on one channel stops now. Walking the list
-    // backwards means a delete cannot move an entry that has not been looked at
-    // yet, and a pedal-up is rare enough that the scan costs nothing.
-    private void pedalUp(chan) { // warp
-        _i = Pedal.voice.length();
-        while (_i >= 1) {
-            if (Pedal.chan.get(_i) + 0 == chan) {
-                _v = Pedal.voice.get(_i) + 0;
-                Voice.off.set(_v, Voice.off.get(_v) + 1);
-                if (Mix.active.get(chan) > 0) {
-                    Mix.active.set(chan, Mix.active.get(chan) - 1);
-                }
-                Pedal.voice.delete(_i);
-                Pedal.chan.delete(_i);
-            }
-            _i -= 1;
-        }
+    // How long a tick lasts, in wall-clock seconds. One home for the three
+    // numbers that decide it: `Tick.rest` (the tick's length in beats, which a
+    // tempo change rewrites), `Player.midiSpeed` (the file's tempo, which a
+    // set-tempo event rewrites) and `Set.speed` (the reader's percentage, which
+    // the settings page rewrites). Called on every pass of the clock so a speed
+    // change is heard on the next frame instead of at the next tempo event --
+    // two divides a frame is nothing beside the picture.
+    //
+    // SPEED scales *time*, not pitch: every sample plays at its own rate, so a
+    // 50% pass is the same recording twice as far apart. That is what a practice
+    // speed has to be -- a slow player is not a detuned one.
+    private void tickLength() { // warp
+        Tick.seconds = Tick.rest * 60 / Player.midiSpeed * 100 / Set.speed;
     }
 
     // The first event still ahead of `tick`, by binary search: the tick list is
     // sorted, and a long stall can leave tens of thousands of events behind.
+    //
+    // The search starts at the first row, not at the cursor: the stall path only
+    // ever jumps *forward*, so starting at the cursor was right for it and wrong
+    // for everything else -- a transport that seeks back would have found the
+    // cursor already past the answer and left it there. A binary search does not
+    // care where it starts, so it starts where both directions are correct.
     private void seekTo(tick) { // warp
-        _lo = Player.cursor;
+        _lo = 1;
         _hi = Player.EvTick.length() + 1;
         while (_lo < _hi) {
             _mid = Operators.math("floor", (_lo + _hi) / 2);
@@ -201,16 +405,207 @@ class core {
         Player.cursor = _lo;
     }
 
+    // ---- transport: seek --------------------------------------------------
+    //
+    // A jump cannot be "set the tick and carry on". The tick is only where the
+    // *dispatcher* is; the channel mixer, the tempo in force and the bank a
+    // percussion channel is on were all built by rows the jump stepped over. So
+    // a jump is three things: let go of what is sounding, move the clock and the
+    // cursors, and replay the rows in between **without making a single voice**.
+    //
+    // The replay is the clock's own `dispatch`, called for the rows that carry
+    // state and nothing else -- kinds 2 to 11 are program, bend, volume, pan,
+    // pedal, modulation, expression, bank select and tempo, every one of them
+    // idempotent, none of them a clone, none of them a sound. Notes are the one
+    // thing that cannot be replayed (a whole passage would fire on one frame), so
+    // what a jump past them leaves behind is exactly what a jump *should* leave:
+    // the notes that were sounding are silent, and the keys they had lit are
+    // dark. The score keeps its progress though -- `notesPlayed` is re-counted
+    // over the rows stepped past, so the HUD's "Notes:x/y" still says where in
+    // the piece the playhead is.
+    //
+    // Cost is the *scan*, not the dispatch: two million `EvKind` reads on a black
+    // MIDI is tens of milliseconds in warp mode, against the seconds that
+    // spawning the voices of those rows would have cost.
+    private void seekJump(target) { // warp
+        // A parameter cannot be assigned in this language, so the clamp lands in
+        // a scratch variable and everything below reads that.
+        _tg = target;
+        if (_tg < 0) {
+            _tg = 0;
+        }
+        if (_tg > Song.endTick) {
+            _tg = Song.endTick;
+        }
+        // Silence first: a jump is not a chord over the top of the old position.
+        // The voices are the one thing that cannot be told where the clock is.
+        Control.broadcast("playerStop");
+        Tick.tick = _tg;
+        Tick.pos = _tg;
+        Tick.nextAt = Sensing.timer() + Tick.seconds;
+        // The books restart with the stream. A skip counter that survived a jump
+        // would report a performance that never happened.
+        Player.notesPlayed = 0;
+        Player.skipped = 0;
+        Player.skipCap = 0;
+        Player.skipVoice = 0;
+        Player.skipRange = 0;
+        // Every key dark. The lights are driven by note *starts* and run to the
+        // note's own end, so a jump backwards would otherwise keep lit every key
+        // that had already been struck ahead of the new position.
+        _i = 1;
+        while (_i <= 128) {
+            Piano.end.set(_i, 0);
+            Piano.len.set(_i, 0);
+            _i += 1;
+        }
+        seekTo(Tick.tick);            // the event cursor
+        seekNoteCursor(Tick.tick);    // ... and the renderer's
+        seekReplay(Player.cursor);
+    }
+
+    // The renderer's cursor: the first note that has not started yet. A note that
+    // started *before* the jump is not drawn and not heard -- it is the same
+    // answer the voices gave the same question, so the picture and the sound
+    // agree, which is the whole point of a jump.
+    private void seekNoteCursor(target) { // warp
+        _lo = 1;
+        _hi = Note.tick.length() + 1;
+        while (_lo < _hi) {
+            _mid = Operators.math("floor", (_lo + _hi) / 2);
+            if (Note.tick.get(_mid) + 0 < target) {
+                _lo = _mid + 1;
+            } else {
+                _hi = _mid;
+            }
+        }
+        Note.cursor = _lo;
+    }
+
+    // Every row before `limit` that carries state, through the same `dispatch`
+    // the clock uses -- so the mixer after a jump cannot disagree with the mixer
+    // after a play. A note row is counted and stepped over: a note at row 3000
+    // does not sound because the reader jumped to row 3001.
+    private void seekReplay(limit) { // warp
+        _i = 1;
+        while (_i < limit) {
+            _k = Player.EvKind.get(_i) + 0;
+            if (_k != 0) {
+                dispatch(_i);
+            } else {
+                _f = 0;
+                if (Player.EvFilt.length() >= _i) {
+                    _f = Player.EvFilt.get(_i) + 0;
+                }
+                // The three verdicts `playRow` refuses to count: a repeat, a row
+                // the filter deleted, and a row pre-calculate silenced.
+                if (_f != 1 && _f != 3 && _f != 4) {
+                    Player.notesPlayed += 1;
+                }
+            }
+            _i += 1;
+        }
+    }
+
+    public void playerSeek() { // hook: broadcast playerSeek
+        seekJump(Tick.seekTo);
+    }
+
     // Everything due, until the frame's note budget is gone. The budget is what
     // `Tick.maxCatchUp` used to be for -- a frame must end -- but counting notes
     // instead of ticks means a dense passage is *finished* over the next frame
     // or two rather than skipped, which is the difference between hearing a
     // black MIDI and hearing the holes in it.
     private void dispatchDue() {
-        while (Player.cursor <= Player.EvTick.length() && Player.EvTick.get(Player.cursor) <= Tick.tick && Tick.notes < Tick.maxNotes) {
-            dispatch(Player.cursor);
+        while (Player.cursor <= Player.EvTick.length() && Player.EvTick.get(Player.cursor) <= Tick.tick && Tick.notes < Tick.maxNotes && Tick.skips < Tick.maxSkips) {
+            playRow();
             Player.cursor += 1;
         }
+    }
+
+    // One row of the event stream: dispatch it, or step over it if it cannot
+    // sound. This is the whole point of the loop above: a black MIDI asks for
+    // fifteen thousand notes a
+    // second and may sound a few dozen at once, so most of its rows are skips,
+    // and asking `dispatch` about every one of them costs a dozen list reads --
+    // the pitch gate, the key light, the channel columns -- to reach an answer
+    // that is one comparison against the live clone count.
+    //
+    // Skips are counted and stepped over here, and they are *not* charged to
+    // `Tick.notes`. That budget is 400 notes a frame, so a tick asking for
+    // fifteen thousand used to take thirty-seven frames to walk: the clock fell
+    // seconds behind on every tick it reached, then jumped ahead to catch up and
+    // never played the file again. It now pays only for notes it really attempts.
+    //
+    // `Player.notesPlayed` *is* charged, because it counts notes due rather than
+    // notes heard: the HUD's `Notes:x/y` is progress through the score, and
+    // `Piano.heard` is `notesPlayed - skipped`, which is the NPS denominator.
+    // A repeated placement (EvFilt 1) is the one row that is none of those: it is
+    // the same note again, so it is not counted at all.
+    private void playRow() {
+        _kind = Player.EvKind.get(Player.cursor) + 0;
+        if (_kind != 0) {
+            dispatch(Player.cursor);
+            return;
+        }
+        _filt = 0;
+        if (Player.EvFilt.length() >= Player.cursor) {
+            _filt = Player.EvFilt.get(Player.cursor) + 0;
+        }
+        if (_filt == 1 || _filt == 3) {
+            return;
+        }
+        if (_filt == 4) {
+            // The aggressive pass already asked the clone budget about this row
+            // and got "no": it is drawn (the picture is the piece) and it is not
+            // played. Counted the way the live budget would have counted it, so
+            // the score's progress and the NPS denominator still add up.
+            Player.notesPlayed += 1;
+            Player.skipped += 1;
+            Player.skipCap += 1;
+            return;
+        }
+        if (_filt == 2) {
+            // Past the tick's audio cap (`Player.tickVoices`): a *sound* verdict
+            // in both filter modes -- the picture keeps it in AUDIO and drops it
+            // in FULL, and neither changes whether it sounds.
+            Player.notesPlayed += 1;
+            Player.skipped += 1;
+            Player.skipFilter += 1;
+            return;
+        }
+        if (Player.black == 1) {
+            // The live clone budget, the same one `dispatch` would test: a line
+            // may use `blackVoices`, a texture `blackReserve` fewer (see
+            // `Player.priNps`). Asked here, with the real number, so this can
+            // never refuse a note the player would have sounded.
+            _cap = Player.maxVoices;
+            if (Player.blackVoices < _cap) {
+                _cap = Player.blackVoices;
+            }
+            _pri = 1;
+            if (Load.trackPri.length() > 0) {
+                _k = Player.EvTrk.get(Player.cursor) + 0;
+                if (_k < 1) {
+                    _k = 1;
+                }
+                if (_k > Load.trackPri.length()) {
+                    _k = Load.trackPri.length();
+                }
+                _pri = Load.trackPri.get(_k) + 0;
+            }
+            if (_pri == 0) {
+                _cap = _cap - Player.blackReserve;
+            }
+            if (Player.voices >= _cap) {
+                Player.notesPlayed += 1;
+                Player.skipped += 1;
+                Player.skipCap += 1;
+                Tick.skips += 1;
+                return;
+            }
+        }
+        dispatch(Player.cursor);
     }
 
     // Everything a song needs before its first tick. `// warp` is load-bearing:
@@ -221,17 +616,50 @@ class core {
     // only shows up where it matters.
     private void prepare() { // warp
         Tick.tick = 0;
+        Tick.pos = 0;
         Tick.notes = 0;
         Tick.active = 1;
+        Tick.paused = 0;             // a new song starts moving: a pause from the last one is not carried over
+        Tick.quit = 0;               // and a stop belonged to the song it stopped
         Tick.gen += 1;
         Mix.synced = Mix.epoch;
         Tick.wait = 4;
         Tick.rest = 0.0625;          // 1 / 2 ** Tick.wait, without the utilities extension
+        // The song ends on a bar line. Its last note stops where the last event
+        // of the stream is, which is almost never a bar, and the roll is a grid
+        // of bars: stopping on the event leaves a half-drawn bar at the top and
+        // puts the ruler's 100% somewhere the grid has no line. So the clock runs
+        // on to the bar that *contains* the end, and the last falling notes and
+        // the last bar line arrive together.
+        //
+        // The end is the last row of the stream, not `Song.ticks`: the stream is
+        // sorted by tick, so its last row is the last event, and that is what the
+        // falling notes end at. `Song.ticks` says the same thing for a file the
+        // converter wrote, and a song whose lists were built some other way can
+        // claim a longer length than it has notes for -- the roll must not stand
+        // empty for the difference.
+        _n = Song.ticks;
+        if (Player.EvTick.length() > 0) {
+            _n = Player.EvTick.get(Player.EvTick.length()) + 0;
+        }
+        _q = Player.beatsPerBar * 16;
+        Song.endTick = Operators.math("ceiling", _n / _q) * _q;
+        if (Song.endTick < _q) {
+            Song.endTick = _q;
+        }
         Player.cursor = 1;
         Player.startEv = 0;
         Player.voices = 0;
         Player.notesPlayed = 0;
         Player.skipped = 0;
+        Player.nps = 0;
+        // The NPS window is measured in *song* seconds, so its counters are too
+        // and must start where the new song does: left from the last song they
+        // pointed minutes ahead of the new one's zero and no sample was taken
+        // for minutes.
+        Piano.npsAt = 0;
+        Piano.npsNote = 0;
+        Piano.heard = 0;
         Player.midiSpeed = 120;
         if (Song.tempo > 0) {
             Player.midiSpeed = Song.tempo;
@@ -269,10 +697,15 @@ class core {
         Mix.variation.clear();
         Mix.bankMsb.clear();
         Mix.bankLsb.clear();
+        Mix.perc.clear();
         Mix.active.clear();
-        Pedal.voice.clear();
-        Pedal.chan.clear();
+        Mix.pitch.clear();
+        Mix.lvl.clear();
+        Mix.lvlD.clear();
+        Daw.evCh = 0;
         repeat (16) {
+            Mix.lvl.add(0);
+            Mix.lvlD.add(0);
             Mix.bend.add(0);
             Mix.vol.add(100);
             Mix.pan.add(0);
@@ -285,65 +718,171 @@ class core {
             Mix.variation.add(0);
             Mix.bankMsb.add(0);
             Mix.bankLsb.add(0);
+            Mix.perc.add(0);
             Mix.active.add(0);
+            Mix.pitch.add(0);
+            Mix.lock.add(0);
         }
+        // Channel 10 is percussion without a file saying so.
+        Mix.perc.set(10, 1);
     }
 
     metadata greenFlag pos 0,0;
     public void greenFlag() {
-        // The song is settled first: the loader draws the input box and parses
-        // whatever is pasted into it, and until that returns the event lists are
-        // not the ones that will play. Nothing below reads them.
-        Control.broadcastAndWait("Music.load");
-        prepare();
-        // The clock.
+        // The menu first, and every time this starts -- not just the first
+        // time. A reader who has just opened the project has not asked for a
+        // song; one whose song has just ended is about to ask for another, and
+        // the menu is where that is asked for. So the whole start is a loop and
+        // "Start Playing" is what leaves it.
         //
-        // `wait 0` is the yield: exactly one frame, every frame, so the pen and
-        // the audio thread always get their turn and the loop cannot spin. It
-        // is deliberately not `rest for beats` -- that block initialises a fresh
-        // stack timer the first time it is reached inside a loop and returns
-        // without yielding, so it busy-waits instead of pacing.
-        //
-        // Which ticks to run comes from the wall clock, not from the frame:
-        // vanilla Scratch is 30 fps and a 198 BPM song wants a tick every 19 ms,
-        // so one tick a frame would play it at 57% speed. Every tick whose time
-        // has passed is fired, bounded by Tick.maxCatchUp so one frame can never
-        // become a burst.
-        Tick.seconds = Tick.rest * 60 / Player.midiSpeed;
-        Tick.nextAt = Sensing.timer() + Tick.seconds;
-        while (Tick.active == 1) {
-            Control.wait(0);
-            _now = Sensing.timer();
-            Tick.notes = 0;
-            // A hidden tab and a long hitch both stop this loop while the wall
-            // clock keeps running. Checked *before* the catch-up loop: draining
-            // three lost seconds a tick at a time fires all of them inside one
-            // frame, which is heard as a blast of notes that are already over.
-            // Skipping is what a seek does, and it is what scratch PFA does.
-            if (_now - Tick.nextAt > Tick.resync && Tick.seconds > 0) {
-                Tick.tick += Operators.math("round", (_now - Tick.nextAt) / Tick.seconds);
-                Tick.nextAt = _now + Tick.seconds;
-                seekTo(Tick.tick);
+        // `Home.show` is the piano's own block (it owns the pen layer the menu
+        // is drawn on), so it is a broadcast; `Home.open` is the Stage variable
+        // it leaves behind, which is what makes the wait here and the paint
+        // there the same fact. The loader's paste box no longer appears by
+        // itself: `Load MIDI` on the menu asks for it, and `prepare` below is
+        // what reads whatever that left in the lists -- so a file pasted at the
+        // menu is the file that plays.
+        while (1) {
+            // The flag is set *here*, not only by the hook it calls: a broadcast
+            // is queued, so `homeShow` runs a frame or more later and the wait
+            // below would test a menu that had not opened yet -- and go straight
+            // on to play the song, with the menu arriving over the top of it.
+            Home.open = 1;
+            Control.broadcast("Home.show");
+            while (Home.open == 1) {
+                Control.wait(0);
             }
-            // The note budget is part of the loop condition, not a `break`:
-            // `break` in JadenScript is `stop this script` (there is no loop
-            // break in Scratch), so using one here would kill the clock the
-            // first time a frame's budget filled -- on exactly the dense songs
-            // this budget exists for.
-            // Tell the sounding notes about a bend or a fader change, once. The
-            // broadcast is fire-and-forget: with nothing changing it never
-            // happens at all.
-            if (Mix.epoch != Mix.synced) {
-                Mix.synced = Mix.epoch;
-                Control.broadcast("retune");
-            }
-            while (_now >= Tick.nextAt && Tick.active == 1 && Tick.notes < Tick.maxNotes) {
-                Tick.tick += 1;
-                Tick.nextAt += Tick.seconds;
-                dispatchDue();
-                if (Player.cursor > Player.EvTick.length()) {
-                    Tick.active = 0;
+            prepare();
+            // The clock.
+            //
+            // `wait 0` is the yield: exactly one frame, every frame, so the pen and
+            // the audio thread always get their turn and the loop cannot spin. It
+            // is deliberately not `rest for beats` -- that block initialises a fresh
+            // stack timer the first time it is reached inside a loop and returns
+            // without yielding, so it busy-waits instead of pacing.
+            //
+            // Which ticks to run comes from the wall clock, not from the frame:
+            // vanilla Scratch is 30 fps and a 198 BPM song wants a tick every 19 ms,
+            // so one tick a frame would play it at 57% speed. Every tick whose time
+            // has passed is fired, bounded by Tick.maxCatchUp so one frame can never
+            // become a burst.
+            // A song can run more than once without the menu in between: REPEAT
+            // finishes it and starts the same one again. The restart is `prepare`,
+            // not just a tick reset -- it is what rebuilds the mixer, the tempo,
+            // the key lights and both cursors, and skipping it is exactly what
+            // leaves a second pass with the first pass's last controller values
+            // (a song that ends on volume 0 would stay silent for ever). The menu
+            // is outside this loop, so `Set.repeat` never costs a click.
+            //
+            // The loop ends on a *flag*, not on `break`: in this language `break`
+            // compiles to `stop this script` (Scratch has no loop break), so a
+            // `break` here would end the whole clock thread -- and with it the
+            // green-flag loop that reopens the menu. That is exactly what Q did
+            // the first time this was written: it stopped the music and left the
+            // reader on a frozen stage with no menu and no clock.
+            _again = 1;
+            while (_again == 1) {
+                tickLength();
+                Tick.nextAt = Sensing.timer() + Tick.seconds;
+                while (Tick.active == 1) {
+                    Control.wait(0);
+                    // A pause is its own loop: the clock keeps yielding every frame,
+                    // so the keys, the menu and the settings page are still read, but
+                    // nothing is dispatched and nothing advances. `Tick.nextAt` is
+                    // pushed forward on every pass, which is what makes the wall time
+                    // spent paused *not owed* -- without it the first frame after a
+                    // resume would be `Tick.resync` seconds behind and the clock would
+                    // answer with a seek, skipping the length of the pause. `Tick.pos`
+                    // is pinned to the tick so the picture sits exactly where it
+                    // stopped instead of creeping into the next one.
+                    while (Tick.paused == 1 && Tick.active == 1) {
+                        Tick.nextAt = Sensing.timer() + Tick.seconds;
+                        Tick.pos = Tick.tick;
+                        Control.wait(0);
+                    }
+                    _now = Sensing.timer();
+                    tickLength();
+                    Tick.notes = 0;
+                    Tick.skips = 0;
+                    // A hidden tab and a long hitch both stop this loop while the wall
+                    // clock keeps running. Checked *before* the catch-up loop: draining
+                    // three lost seconds a tick at a time fires all of them inside one
+                    // frame, which is heard as a blast of notes that are already over.
+                    // Skipping is what a seek does, and it is what scratch PFA does.
+                    if (_now - Tick.nextAt > Tick.resync && Tick.seconds > 0) {
+                        Tick.tick += Operators.math("round", (_now - Tick.nextAt) / Tick.seconds);
+                        Tick.nextAt = _now + Tick.seconds;
+                        seekTo(Tick.tick);
+                    }
+                    // The note budget is part of the loop condition, not a `break`:
+                    // `break` in JadenScript is `stop this script` (there is no loop
+                    // break in Scratch), so using one here would kill the clock the
+                    // first time a frame's budget filled -- on exactly the dense songs
+                    // this budget exists for.
+                    // Tell the sounding notes about a bend or a fader change, once. The
+                    // broadcast is fire-and-forget: with nothing changing it never
+                    // happens at all.
+                    if (Mix.epoch != Mix.synced) {
+                        Mix.synced = Mix.epoch;
+                        // Black mode has nothing to retune: a note in it is short and
+                        // is left to ring out, so a broadcast here would walk a clone
+                        // per sounding note for a bend nothing will hear.
+                        if (Player.black == 0) {
+                            Control.broadcast("retune");
+                        }
+                    }
+                    while (_now >= Tick.nextAt && Tick.active == 1 && Tick.notes < Tick.maxNotes) {
+                        Tick.tick += 1;
+                        Tick.nextAt += Tick.seconds;
+                        dispatchDue();
+                        metronome();
+                        // Every event played *and* the clock has reached the end bar
+                        // (`Song.endTick`, see `prepare`). The cursor alone stopped the
+                        // clock on the last event, which is mid-bar; stopping on the bar
+                        // is what lets the picture end where the roll says it does.
+                        if (Player.cursor > Player.EvTick.length() && Tick.tick >= Song.endTick) {
+                            // Parked on the end bar, so the transport reads where the
+                            // song ended: after a long stall the clock catches up in
+                            // wall-clock time and can overshoot the bar it was stopping
+                            // at, and a HUD showing 12,062 of 8,251 is nobody's friend.
+                            Tick.tick = Song.endTick;
+                            Tick.active = 0;
+                        }
+                    }
+                    // The picture's clock: the tick the dispatcher has reached plus how
+                    // far into the next one the wall clock has got. Without it the
+                    // screen can only change when `Tick.tick` does, and a slow song
+                    // updates the picture eight or ten times a second while the pen has
+                    // room for thirty -- the *music* is fine, the movement is not.
+                    if (Tick.seconds > 0) {
+                        Tick.pos = Tick.tick + (_now - (Tick.nextAt - Tick.seconds)) / Tick.seconds;
+                        if (Tick.pos > Tick.tick + 0.999) {
+                            Tick.pos = Tick.tick + 0.999;
+                        }
+                        if (Tick.pos < Tick.tick) {
+                            Tick.pos = Tick.tick;
+                        }
+                    } else {
+                        Tick.pos = Tick.tick;
+                    }
                 }
+                // The song is over -- or the reader stopped it, which is the
+                // same clock fact and a different intention. Two answers, in
+                // this order: play it again (REPEAT), or go back to the menu
+                // with the file still loaded (one Enter away from playing it
+                // again). `Tick.quit` outranks REPEAT: a stop is the reader
+                // asking to leave, and a player that answers it by playing the
+                // song again cannot be quit at all.
+                if (Set.repeat == 0 || Tick.quit == 1) {
+                    _again = 0;
+                } else {
+                    prepare();
+                }
+            }
+            // `break` *is* right here: leaving the green-flag loop is what this
+            // knob asks for, and there is no loop after it to come back to.
+            if (Player.repeat == 0) {
+                break;
             }
         }
     }

@@ -2767,6 +2767,54 @@ class I386LinuxBootTests(unittest.TestCase):
         self.assertNotIn("K", mach.serial_text())
 
 
+class I386InitStubTests(unittest.TestCase):
+    """`/init` is assembled flat and wrapped in an ELF by hand, and the two
+    have to agree about where the code lands.
+
+    The wrapper puts one segment at `ELF_BASE` with the headers *inside* it, so
+    the first byte of the flat binary is at `ELF_BASE + 84`. An `org` that says
+    `ELF_BASE` puts every absolute address in the stub 84 bytes low: `sys_write`
+    then reads its message out of the ELF header, answers -EFAULT, and the
+    `hlt` that follows is a #GP in ring 3 -- PID 1 faults, and a kernel that
+    has booted perfectly panics with "Attempted to kill init".
+    """
+
+    ASM = ROOT / "userspace" / "i386" / "linuxinit.asm"
+
+    def test_the_stub_is_assembled_where_the_elf_puts_it(self) -> None:
+        import mklinuxiso
+
+        text = self.ASM.read_text()
+        org = None
+        for line in text.splitlines():
+            stripped = line.split(";")[0].split()
+            if len(stripped) >= 2 and stripped[0].lower() == "org":
+                org = int(stripped[1], 16)
+        self.assertIsNotNone(org, "linuxinit.asm has no org")
+        self.assertEqual(org, mklinuxiso.ELF_CODE,
+                         "org and mklinuxiso.ELF_CODE disagree: the stub's "
+                         "absolute addresses would be wrong by the header size")
+
+    def test_the_elf_entry_is_the_first_instruction_and_the_message_after(self) -> None:
+        import struct
+        import mklinuxiso
+
+        stub = ROOT / "userspace" / "i386" / "linuxinit.bin"
+        if not stub.exists():
+            self.skipTest("run make i386-extras")
+        elf = mklinuxiso.elf32(stub.read_bytes())
+        self.assertEqual(struct.unpack_from("<I", elf, 24)[0], mklinuxiso.ELF_CODE,
+                         "the entry point is the first byte of code")
+        code = elf[52 + 32:]
+        at = code.index(b"\xb9")                       # mov ecx, imm32
+        message = struct.unpack_from("<I", code, at + 1)[0]
+        # inside the segment -- which starts at the first byte of code, not at
+        # the ELF base -- and on the string itself
+        self.assertGreaterEqual(message, mklinuxiso.ELF_CODE,
+                                "the message is in the loaded segment, not in the header")
+        self.assertIn(b"jsw: /init is running", elf[message - mklinuxiso.ELF_CODE:])
+
+
 class I386LinuxDiskTests(unittest.TestCase):
     """Booting Linux off the disk: LBA 0 reads the stage 2, the stage 2 reads
     the kernel into `code32_start` and hands over.

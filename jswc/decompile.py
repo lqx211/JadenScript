@@ -21,6 +21,7 @@ from .keysim_blocks import KEYSIM_KEY_LABELS
 _KEYSIM_LABEL_OF: dict[str, str] = {v: k for k, v in KEYSIM_KEY_LABELS.items()}
 from . import extensions as extension_tables
 from .extensions import reverse as reverse_extension
+from .penplus_blocks import PENPLUS_EXTENSION, menu_word as penplus_menu_word
 from .keywords import ALL_KEYWORDS, NUMBER_WORDS
 from .sb3 import DEFAULT_SVG
 from .sb3_read import LoadedProject
@@ -1903,7 +1904,11 @@ class Decompiler:
         for name, arg_type, menu in spec.args:
             if name in spec.values:
                 continue  # pinned by the alias
-            if menu:
+            if menu and not self._is_menu_input(blocks, block, name):
+                # An `acceptReporters` menu given a reporter: the value is
+                # computed, so it is not a name to quote but an expression.
+                args.append(self._value(blocks, block, name))
+            elif menu:
                 value = self._menu_field(blocks, block, name, menu)
                 constant = (
                     MICROBIT_CONSTANT_NAMES.get(value) if namespace == "microbit" else None
@@ -1913,6 +1918,11 @@ class Decompiler:
                     if namespace == "keySim" and menu == "KEYS"
                     else None
                 )
+                if namespace == "PenPlus" and label is None:
+                    # `PenPlus.squareSet("rotation", 45)` reads; the block
+                    # stores "2", so the dropdown is written back as the word
+                    # that compiles to it.
+                    label = penplus_menu_word(menu, value)
                 if label is not None:
                     # The dropdown says "space" and stores `" "`: write the name
                     # a reader recognises, which compiles back to the value.
@@ -1934,6 +1944,15 @@ class Decompiler:
             else:
                 args.append(self._value(blocks, block, name))
         return f"{namespace}.{method}({', '.join(args)})"
+
+    @staticmethod
+    def _is_menu_input(blocks: dict, block: dict, name: str) -> bool:
+        """Whether this argument is a dropdown rather than a computed value."""
+        raw = (block.get("inputs") or {}).get(name)
+        if not (isinstance(raw, list) and len(raw) > 1 and isinstance(raw[1], str)):
+            return False
+        shadow = blocks.get(raw[1])
+        return bool(shadow) and "_menu_" in str(shadow.get("opcode"))
 
     def _menu_field(self, blocks: dict, block: dict, name: str, menu: str) -> str:
         raw = (block.get("inputs") or {}).get(name)

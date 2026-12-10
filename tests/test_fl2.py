@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from tools.midi_to_fl2 import (
+    HOLD_TICKS,
     KIND_BEND,
     KIND_CC7,
     KIND_OFF,
@@ -22,6 +23,7 @@ from tools.midi_to_fl2 import (
     apply_bank,
     bank_slots,
     expand,
+    json_numbers,
     load_bank,
     notes_of,
     read,
@@ -44,6 +46,23 @@ def cc(tick: int, control: int, value: int, chan: int = 0) -> Message:
     return Message(tick, "cc", chan, control=control, value=value)
 
 
+class NumberFormatTests(unittest.TestCase):
+    def test_a_whole_float_is_written_as_an_integer(self):
+        """`0.0` costs three bytes of `project.json` and `0` costs one.
+
+        The pitch-correction lists are two thirds of a baked project's JSON and
+        almost every value in them is a whole semitone. The VM reads both forms
+        as the same number, so this is free bytes against a hard 5 MB limit --
+        but only whole values: `-0.5` has to stay a half.
+        """
+        self.assertEqual(
+            json_numbers([0.0, -1.0, 2.0, 0.5, -0.25, 7]),
+            [0, -1, 2, 0.5, -0.25, 7],
+        )
+        # And the rewrite is value-for-value: nothing the player reads changes.
+        self.assertEqual(json_numbers([0.0, -1.0, 0.5]), [0.0, -1.0, 0.5])
+
+
 class ExpandTests(unittest.TestCase):
     def test_a_note_becomes_on_and_off_on_the_same_voice(self):
         fl2 = expand([on(0, 60), off(PPQ, 60)], ppq=PPQ)
@@ -64,6 +83,23 @@ class ExpandTests(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         self.assertEqual(notes[0]["tick"], 0)
         self.assertEqual(notes[0]["length"], 64, "pedal release at beat 4 -> tick 64")
+
+    def test_a_pedal_that_is_never_lifted_stops_after_a_bar(self):
+        """CC64 down with no up is a file saying "ring until the end of the song".
+
+        That is a real export slip -- `AIR 鸟之诗` has it -- and taken literally it
+        holds every note of the song at once, which is more voices than the
+        player has and longer than any sample in the bank. A bar is the bound,
+        and the loader uses the same one (`Load.holdTicks`).
+        """
+        # A second phrase eight beats later, so the song is longer than the
+        # bound and the held note is cut by the bound rather than by the end.
+        messages = [on(0, 60), cc(0, 64, 127), off(PPQ, 60),
+                    on(PPQ * 8, 64), off(PPQ * 9, 64)]
+        by_note = {note["note"]: note for note in notes_of(expand(messages, ppq=PPQ))}
+        self.assertEqual(by_note[60]["length"], HOLD_TICKS,
+                         "the hold stops at the bar, not at the end of the file")
+        self.assertEqual(by_note[64]["length"], 16, "the note after the pedal is a key")
 
     def test_pedal_only_holds_its_own_channel(self):
         messages = [
@@ -234,6 +270,25 @@ class ThinTests(unittest.TestCase):
         notes = self.cluster(0, 10, 4)
         self.assertEqual(thin(notes, per_tick=0, voices=0), notes)
 
+    def test_thinning_keeps_every_note_in_the_renderers_table(self):
+        """The budget is for the voice engine, not the score.
+
+        A black MIDI thinned to fit the player must still draw every note: the
+        falling-note view reads `Note.*`, which is built from the full note
+        list. Otherwise the art loses exactly the notes the audio budget took
+        away, and `Song.notes` -- the renderer's loop bound -- is short too.
+        """
+        messages = []
+        for note in range(30, 158):
+            messages.append(on(0, note))
+            messages.append(off(30, note))       # one player tick: not sustained
+        fl2 = expand(messages, ppq=PPQ, per_tick=16)
+        self.assertEqual(sum(1 for kind in fl2.kinds if kind == KIND_ON), 16)
+        self.assertEqual(len(fl2.n_ticks), 128)
+        self.assertEqual(sorted(fl2.n_keys), list(range(30, 158)))
+        self.assertEqual(fl2.meta["notes"], 128)
+        self.assertEqual(fl2.meta["audio_notes"], 16)
+
 
 class BankTests(unittest.TestCase):
     def bank(self) -> dict:
@@ -280,17 +335,21 @@ class BankTests(unittest.TestCase):
         self.assertEqual(fl2.semis[index], 1.5)
 
     def many_slot_bank(self, slots: int = 4) -> dict:
-        """One program, `slots` samples spread over the keyboard.
+        """One program, `slots` samples three semitones apart around middle C.
 
-        Each sample has one root note, exactly as a real bank does: the semitones
-        in a row are ``note - root``, which is what makes a slot reusable for
-        another pitch.
+        Three semitones is what a real font records -- one sample per minor
+        third, as `gm.sf2` does with one per key -- and the spacing is what makes
+        an allocator's choices meaningful: a move to a neighbouring sample is a
+        detune, a move to a sample an octave away is a different note. A fixture
+        with the samples thirty semitones apart would ask the allocator to choose
+        between cutting and transposing, which is a different question.
         """
         out = Path(self.tmp.name) / "many.json"
-        roots = [(k + 0.5) * 128 / slots for k in range(slots)]
-        notes = [[min(slots - 1, int(note / (128 / slots))),
-                  note - roots[min(slots - 1, int(note / (128 / slots)))]]
-                 for note in range(128)]
+        roots = [63 + 3 * (k - (slots - 1) / 2) for k in range(slots)]
+        notes = []
+        for note in range(128):
+            nearest = min(range(slots), key=lambda k: abs(roots[k] - note))
+            notes.append([nearest, note - roots[nearest]])
         out.write_text(json.dumps({
             "sprites": {"synth.gm.a": {"sounds": []}},
             "presets": [{"bank": 0, "program": 0, "name": "Organ", "sprite": "synth.gm.a", "notes": notes}],
@@ -334,6 +393,46 @@ class BankTests(unittest.TestCase):
         self.assertEqual(fl2.meta["restrikes"], 1)
         self.assertEqual(fl2.meta["stolen_slots"], 0)
 
+    def test_a_crowded_pitch_cuts_rather_than_transposing(self):
+        """A free slot is not free if it is a fifth away.
+
+        A thinned bank has its samples six to sixteen semitones apart, so on a
+        crowded file every note can find "a free slot" that plays a different
+        note. The allocator used to rank "don't cut" above "don't transpose",
+        which moved notes up to seven octaves on a black MIDI -- heard as a
+        transposed piano. A substitute has to stay within a couple of semitones
+        of the bank's own answer for that pitch; past that, cutting the note
+        that holds the ideal slot is the better trade.
+        """
+        out = Path(self.tmp.name) / "far_apart.json"
+        roots = {60: 0, 72: 1, 84: 2}
+        notes = []
+        for note in range(128):
+            nearest = min(roots, key=lambda root: abs(root - note))
+            notes.append([roots[nearest], note - nearest])
+        out.write_text(json.dumps({
+            "sprites": {"synth.gm.a": {"sounds": []}},
+            "presets": [{"bank": 0, "program": 0, "name": "Thinned", "sprite": "synth.gm.a",
+                         "notes": notes}],
+        }), encoding="utf-8")
+        bank = load_bank(out)
+
+        # Six notes around one sample, on a program with three slots: three of
+        # them cannot have their own, and none may be moved onto 72 or 84.
+        chord = list(range(60, 66))
+        messages = [on(0, note) for note in chord] + [off(PPQ, note) for note in chord]
+        fl2 = expand(messages, ppq=PPQ)
+        apply_bank(fl2, bank)
+        played = [(int(fl2.a[i]), fl2.slots[i], fl2.semis[i])
+                  for i, kind in enumerate(fl2.kinds) if kind == KIND_ON]
+        # The bank's own answer for 60..65 is at most five semitones off (65 is
+        # closest to 60), and two more is the allowed cost of a move.
+        for note, slot, semis in played:
+            self.assertLessEqual(abs(semis), 5 + 2,
+                                 f"note {note} was moved to a slot {semis:+.0f} away: {played}")
+        self.assertLess(len({slot for _n, slot, _s in played}), len(chord),
+                        f"the chord has more notes than the instrument has samples: {played}")
+
     def test_a_chord_past_the_sample_count_is_counted_not_hidden(self):
         """A program with fewer samples than voices has to steal; say so."""
         messages = [on(0, note) for note in (60, 62, 64)]
@@ -349,6 +448,97 @@ class BankTests(unittest.TestCase):
         index = fl2.kinds.index(KIND_ON)
         self.assertEqual(fl2.sprites[index], 1, "synth.gm.h is sprite index 1")
         self.assertEqual(fl2.slots[index], 3)
+
+    def two_kit_bank(self) -> dict:
+        """A font with two drum kits, so picking the wrong one is visible."""
+        out = Path(self.tmp.name) / "kits.json"
+        out.write_text(json.dumps({
+            "sprites": {"synth.gm.a": {"sounds": []}, "synth.gm.h": {"sounds": []}},
+            "presets": [
+                {"bank": 0, "program": 0, "name": "Piano", "sprite": "synth.gm.a",
+                 "notes": [[7, 0.0] for _ in range(128)]},
+                {"bank": 128, "program": 0, "name": "Standard", "sprite": "synth.gm.h",
+                 "notes": [[3, 0.0] for _ in range(128)]},
+                {"bank": 128, "program": 24, "name": "Electronic", "sprite": "synth.gm.h",
+                 "notes": [[5, 0.0] for _ in range(128)]},
+            ],
+        }), encoding="utf-8")
+        return load_bank(out)
+
+    def test_bank_select_picks_the_variation_bank(self):
+        """CC0/CC32 name a bank; a program change only names a slot inside it."""
+        out = Path(self.tmp.name) / "variation.json"
+        out.write_text(json.dumps({
+            "sprites": {"synth.gm.a": {"sounds": []}},
+            "presets": [
+                {"bank": 0, "program": 0, "name": "Piano", "sprite": "synth.gm.a",
+                 "notes": [[7, 0.0] for _ in range(128)]},
+                {"bank": 1, "program": 0, "name": "Warm Piano", "sprite": "synth.gm.a",
+                 "notes": [[2, 0.0] for _ in range(128)]},
+            ],
+        }), encoding="utf-8")
+        bank = load_bank(out)
+        fl2 = expand([cc(0, 0, 0), cc(0, 32, 1), Message(0, "program", 0, program=0),
+                      on(0, 60), off(PPQ, 60)], ppq=PPQ)
+        apply_bank(fl2, bank)
+        index = fl2.kinds.index(KIND_ON)
+        self.assertEqual(fl2.slots[index], 2, "CC32 = 1 is bank 1, not the base bank")
+
+    def test_a_bank_the_font_does_not_carry_plays_the_base_program(self):
+        """A variation this font has not got must not fall silent or go to a kit."""
+        fl2 = expand([cc(0, 0, 3), cc(0, 32, 7), Message(0, "program", 0, program=40),
+                      on(0, 60), off(PPQ, 60)], ppq=PPQ)
+        apply_bank(fl2, self.bank())
+        index = fl2.kinds.index(KIND_ON)
+        self.assertEqual(fl2.sprites[index], 0)
+        self.assertEqual(fl2.slots[index], 9, "program 40 of the base bank")
+
+    def test_a_gm2_kit_number_picks_the_kit(self):
+        """CC0 = 120 says "percussion", CC32 = the kit, and GM2 numbers them 3, 8.
+
+        The kit number is not the program the font keeps it at -- kit 3 is the
+        electronic kit at program 24 -- so a player that hands the number
+        straight to the bank plays the standard drums instead.
+        """
+        fl2 = expand([cc(0, 0, 120), cc(0, 32, 3), on(0, 38, chan=0),
+                      off(PPQ, 38, chan=0)], ppq=PPQ)
+        apply_bank(fl2, self.two_kit_bank())
+        index = fl2.kinds.index(KIND_ON)
+        self.assertEqual(fl2.slots[index], 5, "the electronic kit's snare, not the standard's")
+
+    def test_a_kit_the_bank_does_not_have_plays_the_standard_one(self):
+        """Kit numbers are names, not a scale -- the nearest kit is a wrong kit.
+
+        鳥の詩 asks for program 30 on its drum channel. gm.sf2's nearest kit to
+        30 is its 25, a "TR-808" whose samples are a marimba and a xylophone, so
+        the kick came out as a marimba. A synth keeps the kit it was on; the
+        bank has to answer with the standard kit, not with a neighbour.
+        """
+        fl2 = expand([on(0, 36, chan=9), Message(0, "program", 9, program=30),
+                      on(0, 38, chan=9), off(PPQ, 36, chan=9), off(PPQ, 38, chan=9)], ppq=PPQ)
+        apply_bank(fl2, self.two_kit_bank())
+        # two_kit_bank carries kits 0 and 24; 30 is neither, and neither is it
+        # "close to" 24 -- the standard kit is the answer.
+        pieces = [(int(fl2.ticks[i]), int(fl2.a[i]), fl2.slots[i])
+                  for i, kind in enumerate(fl2.kinds) if kind in (KIND_PROGRAM, KIND_ON)]
+        self.assertEqual(pieces[1][2], 3, "program 30 must not land on kit 24")
+        self.assertEqual(pieces[2][2], 3)
+
+    def test_a_kit_change_mid_song_needs_no_note_to_restart_it(self):
+        fl2 = expand([on(0, 38, chan=9), off(PPQ, 38, chan=9),
+                      cc(PPQ, 0, 120, chan=9), cc(PPQ, 32, 3, chan=9),
+                      on(PPQ, 38, chan=9), off(2 * PPQ, 38, chan=9)], ppq=PPQ)
+        apply_bank(fl2, self.two_kit_bank())
+        slots = [fl2.slots[i] for i, kind in enumerate(fl2.kinds) if kind == KIND_ON]
+        self.assertEqual(slots, [3, 5], "standard kit, then the electronic one")
+
+    def test_a_program_change_after_a_note_at_the_same_tick_still_wins(self):
+        """The GM reset a file opens with is one track; the real program is another."""
+        fl2 = expand([on(0, 60), Message(0, "program", 0, program=40, track=5),
+                      off(PPQ, 60)], ppq=PPQ)
+        apply_bank(fl2, self.bank())
+        index = fl2.kinds.index(KIND_ON)
+        self.assertEqual(fl2.slots[index], 9, "the tick's program change decides the note")
 
 
 def _have_mido() -> bool:

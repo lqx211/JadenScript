@@ -1,4 +1,12 @@
-// The settings page, drawn with the terminal in terminal.inc.jsw.
+// The settings page: a sidebar of three sections and a scrolling pane of rows,
+// drawn with the pen text engine in pte.inc.jsw (Roboto, baked by
+// `tools/font_bake.py` into `assets/lists/Pte.*.jsa`).
+//
+// The console font in terminal.inc.jsw is still what the HUD is written in --
+// a fixed grid is the right tool for a strip of live numbers -- and this page is
+// where a proportional face earns its keep: a row is a label and a value with a
+// hairline under it, and "Horizon (Ticks)" is 84 px of Roboto 11 where a grid of
+// eight-pixel cells would spend 120 and look like a spreadsheet.
 //
 // The example project (userspace/MIDIPlayer_Example_3DKeyboard.sb3) keeps its
 // switches in Stage variables and every one this player also has is here:
@@ -7,17 +15,33 @@
 //     発音時発光      -> GLOW ON NOTE-ON
 //     piano          -> KEYBOARD
 //     テキスト表示モード -> HUD
-//     発音時ラグ軽量化  -> (dropped: the note filter it toggled is gone -- every
-//                          note is played now, see core.jsw `dispatch`)
+//     発音時ラグ軽量化  -> FILTER             (the example's own switch, and the
+//                          one thing this player still filters: see below)
+//     (none)         -> BLACK MIDI         a mode the example does not have: a
+//                          file past `Player.blackNotes` switches it on by
+//                          itself, because a hundred thousand notes cannot be
+//                          performed with the care one song's worth gets. It
+//                          does not choose the sound source -- SOUND MODE does,
+//                          in black mode as much as outside it.
 //     Note speed     -> HORIZON + DEPTH        (it has one; the road here is
 //                                               two, see main.jsw)
 //
 // and the sound source, which the example does not have.
 //
-// DEFAULT is the sample bank: one clone per note playing its own sample, with
-// GM programs 0..7 taken from the 3D keyboard example's own 128 per-key piano
-// samples (make np5-piano) -- the timbre that project is known for, at the price
-// of a big sprite.
+// FILTER is the performance budget, and it is a setting rather than a rule
+// because the right answer depends on the file. OFF sounds everything the voice
+// pool can hold. AUDIO -- the default -- keeps every note in the picture and
+// only thins the *sound*: repeated placements and notes past the per-tick cap
+// still fall, still light the keyboard and still count, so no art disappears.
+// FULL thins the falling notes as well, which is what a 15-million-note black
+// MIDI needs to be watchable at all; the keyboard still lights from the event
+// stream. See `Player.filter` in main.jsw. Changing it re-plans the song that
+// is already loaded (`loader.jsw` `refilter`), so the picture changes at once.
+//
+// DEFAULT is the sample bank: one clone per note playing its own sample. The
+// piano (GM programs 0..7) is the SoundFont's own; the 3D example's 128 per-key
+// samples are still one `make np5-piano` away, but they are mastered much lower
+// than the other instruments and disappear under a full arrangement.
 //
 // SCRATCH is what the example does: `Music.playNote` with the music extension's
 // 21 instruments, capped at 30 notes at a time on scratch.mit.edu
@@ -30,33 +54,174 @@
 // the tempo events), `白鍵と黒鍵` only recolours the keys, and program change is
 // always honoured.
 //
-// Keys: up/down move, left/right change, space toggles, s shows or hides the
-// page, enter closes it, q stops everything.
+// Keys: up/down move through the whole list (the pane scrolls to follow),
+// left/right change, space toggles, `.` and `,` cross a section at a time, f
+// cycles FILTER from anywhere (it is the one switch worth reaching mid-song), v
+// flips the view, s shows or hides the page, enter closes it, q stops everything.
+// The pointer works too: a press that ends where it started is a click on a row
+// or on a section name, and a press that moves is a scroll of the pane.
 
 private _sk;                       // the key down now
 private _s1;
 private _s2;
-private _sn;                       // the settings loop counter
+
+// "V5.2 Beta 1" out of the flags in version.jsw. Built when the page opens
+// rather than per paint: two joins of a number the reader is not editing can
+// only go wrong, and the flags are the thing a release edits.
+private void settingsVersion() { // warp
+    Meta.name = join("V", Meta.version);
+    if (Meta.isRelease == 1) {
+        Meta.name = join(Meta.name, " Release");
+    } else {
+        Meta.name = join(Meta.name, join(" Beta ", Meta.beta));
+    }
+}
 
 private void settingsOpen() {
     Set.open = 1;
+    Set.leave = 0;
+    if (Home.open == 1 && Set.fade < 1) {
+        // Opened from the menu: one page is already covering the stage, so there
+        // is nothing to cross-fade and ramping from 0 would be no fade at all --
+        // the new page would simply appear. Going back to the backdrop for the
+        // first frame and fading in from there is the transition a page wants.
+        Set.fade = 100;
+    }
+    settingsVersion();
+    Set.marqAt = Sensing.timer();  // the name starts its hold from the top
+    Set.marqX = -9999;             // ... and the first frame paints it
+    Set.marq = 0;                  // re-measure: the song may have changed
+    Set.marqW = 0;
+    settingsReveal();              // the cursor may be a dozen rows down
     Set.dirty = 1;                 // paint it on the next frame, not in half a second
+    pageFadeTo(0);                 // in, over the picture or over the menu
 }
 
+// Closing is a fade and then `settingsShut`: the page stays on the layer while
+// it goes, so the frames in between still have something to draw.
 private void settingsClose() {
+    Set.leave = 1;
+    pageFadeTo(100);
+}
+
+private void settingsShut() { // warp
     Set.open = 0;
+    // The page painted the whole stage, HUD strip included: the next frame has
+    // to repaint the strip too, or it keeps a slice of the page.
+    Piano.fullClear = 1;
+    Piano.hudDirty = 1;
     // The stage is about to be repainted by the 3D loop, and its gate compares
     // the clock with the time of its own last frame -- which the page did not
     // touch. Losing a run's worth of minutes that way is a blank screen.
     Piano.drawn = -1;
+    Set.dirty = 1;
+    if (Home.open == 1) {
+        // It was opened from the menu, so it goes back to the menu -- and the
+        // menu is still there, so this one fades *in* rather than appearing out
+        // of the backdrop.
+        pageFadeTo(0);
+    }
+}
+
+// ---- the fade -------------------------------------------------------------
+//
+// `Set.fade` is the transparency the page is painted at: 100 is invisible, 0 is
+// solid, so opening a page ramps from 100 and closing one ramps back to it. The
+// ramp is on the wall clock (`Set.fadeSec`), because a fade counted in frames is
+// over before it is seen at 180 frames a second and crawls at 30. `Set.leave` is
+// who asked: a fade that ends at 100 has finished closing something.
+private void pageFadeTo(target) {
+    if (Set.fade == target) {
+        return;
+    }
+    Set.fadeFrom = Set.fade;
+    Set.fadeTo = target;
+    Set.fadeAt = Sensing.timer();
+}
+
+private void pageFadeStep() { // warp
+    if (Set.fade != Set.fadeTo) {
+        _pgT = (Sensing.timer() - Set.fadeAt) / Set.fadeSec;
+        if (_pgT < 0) {
+            _pgT = 0;
+        }
+        if (_pgT >= 1) {
+            Set.fade = Set.fadeTo;
+        } else {
+            Set.fade = Set.fadeFrom + (Set.fadeTo - Set.fadeFrom) * _pgT;
+        }
+        Set.dirty = 1;
+    }
+}
+
+// The end of a fade that was taking a page away. It runs *after* the frame that
+// painted the page, never before: the layer would otherwise be left holding a
+// page drawn from a state the player has already left.
+private void pageCheckLeave() { // warp
+    if (Set.leave == 1 && Set.fade >= 100) {
+        Set.leave = 0;
+        if (Set.open == 1) {
+            settingsShut();
+        } else {
+            homeShut();
+        }
+    }
 }
 
 // One press is one action: the key is acted on when it goes down, not while it
 // stays down, so holding an arrow does not run the cursor off the page.
 private void settingsPoll() {
+    if (Home.open == 1 && Set.open == 0) {
+        // The menu owns the stage: its own keys, its own pointer, and no camera
+        // tilt -- there is no picture behind it to tilt.
+        Set.iconOn = 0;
+        Set.iconDown = 0;
+        homePoll();
+        return;
+    }
+    if (Daw.open > 0) {
+        // The dialog is modal: the page (or the picture) behind it does not get
+        // a key while a question is on the screen.
+        dawPoll();
+        return;
+    }
+    if (Daw.on == 1 && Set.open == 0) {
+        // The DAW's own keys, and *only* them: the roll's page must not answer
+        // an arrow meant for a track row. A page opened over the DAW takes the
+        // keyboard back (`Set.open == 1` falls through to it), which is what `S`
+        // in the DAW is for.
+        dawKeys();
+        return;
+    }
+    settingsIconPoll();
     if (Load.ask == 1) {
         Set.held = "";             // the input box owns the keyboard
         return;
+    }
+    if (Set.open == 1) {
+        // Dragging has to be sampled every frame, not on a key's edge, so it is
+        // here and not in the `elif` chain below -- and so does the glide, which
+        // is a frame's worth of movement, not a key's.
+        settingsMouse();
+        settingsMarqueeTick();
+        if (Set.edit > 0) {
+            settingsTypePoll();
+            // Enter and escape *leave* the field, and the page's own chain must
+            // not see them as fresh presses when they do: the enter that commits
+            // a number is not the enter that closes the page. Marking the key as
+            // already held is what makes the edge detector agree.
+            if (Set.typeHeld == "enter" || Set.typeHeld == "escape") {
+                Set.held = "e";
+            }
+            // The caret blinks on the clock, so the page has to keep painting
+            // while a field is focused.
+            Set.dirty = 1;
+            return;
+        } else {
+            if (Set.drop == 0 && Set.drag == 0) {
+                settingsGlide();
+            }
+        }
     }
     _sk = "";
     if (Sensing.keyPressed("left arrow")) {
@@ -71,8 +236,42 @@ private void settingsPoll() {
         _sk = "_";
     } elif (Sensing.keyPressed("enter")) {
         _sk = "e";
+    } elif (Sensing.keyPressed("b")) {
+        _sk = "b";
+    } elif (Sensing.keyPressed("m")) {
+        // The metronome is the one switch worth reaching mid-song, so it has a
+        // key of its own: M, from here, page or no page.
+        _sk = "m";
+    } elif (Sensing.keyPressed("f")) {
+        // The filter is the one switch worth reaching while a song plays, so
+        // it has its own key as well as a row on the page.
+        _sk = "f";
+    } elif (Sensing.keyPressed("v")) {
+        // The view, for the same reason: whether the roll recedes or falls flat
+        // is a question about the song in front of you, not a setting to open a
+        // page for.
+        _sk = "v";
+    } elif (Sensing.keyPressed("escape")) {
+        _sk = "esc";
+    } elif (Sensing.keyPressed(",")) {
+        // Previous and next section, on the two keys either side of "m": a page
+        // that folds three sections into one list needs a way to cross them
+        // without walking the rows, and "[" / "]" are not keys the engine names.
+        _sk = ",";
+    } elif (Sensing.keyPressed(".")) {
+        _sk = ".";
     } elif (Sensing.keyPressed("s")) {
         _sk = "s";
+    } elif (Sensing.keyPressed("j")) {
+        // The transport's: back a bar, forward a bar, eight with shift. `[` and
+        // `]` are not keys the engine has a name for, and "," / "." are already
+        // the settings page's sections.
+        _sk = "j";
+    } elif (Sensing.keyPressed("k")) {
+        _sk = "k";
+    } elif (Sensing.keyPressed("p")) {
+        // Panic: all notes off, without moving the song.
+        _sk = "p";
     } elif (Sensing.keyPressed("q")) {
         _sk = "q";
     } elif (Sensing.keyPressed("d")) {
@@ -90,10 +289,69 @@ private void settingsPoll() {
         return;
     }
     if (_sk == "q") {
-        // Quit: the red button, but from the keyboard. The pen layer keeps the
-        // last frame, so the page stays up to be read.
+        // Stop, and back to the menu -- not the red button. The red button kills
+        // the green-flag loop as well, so there is no player left to come back
+        // to and the menu never reappears; this ends the *performance* instead,
+        // and the loop in `core.jsw` is already written to reopen the menu when
+        // it does (`Tick.active` is what the clock branches on).
+        //
+        // The voices have to be told separately: a note is parked in a wait for
+        // its own length and only notices a stopped clock when that wait is over,
+        // so without the broadcast a chord rings on for seconds after the stop.
         Set.open = 0;
-        Control.stopAll();
+        Set.debug = 0;
+        Set.held = "";
+        Piano.fullClear = 1;
+        Piano.hudDirty = 1;
+        Tick.quit = 1;             // this is a stop, not the end: REPEAT must not answer it
+        Tick.active = 0;
+        Control.broadcast("playerStop");
+        return;
+    }
+    if (_sk == "j" || _sk == "k") {
+        // One bar, snapped to the bar grid so four presses land on four bars
+        // rather than on four ticks-with-a-bar-added; shift asks for eight.
+        // `Tick.seekTo` is the destination and `playerSeek` is the request --
+        // the jump belongs to the clock, which owns the mixer and the cursors.
+        // Everything the jump has to do is in `seekJump`.
+        _sb = Player.beatsPerBar * 16;
+        _sn = Operators.math("floor", Tick.tick / _sb);
+        _sj = 1;
+        if (Sensing.keyPressed("shift")) {
+            _sj = 8;
+        }
+        if (_sk == "j") {
+            _sj = _sj * -1;
+        }
+        Tick.seekTo = (_sn + _sj) * _sb;
+        Control.broadcast("playerSeek");
+        Piano.fullClear = 1;
+        Set.dirty = 1;
+        return;
+    }
+    if (_sk == "p") {
+        // A panic is for the note that will not stop: the clock stays where it
+        // is (the song is not over and the reader is not asking to leave), the
+        // voices are cut where they stand, and the channel columns on the debug
+        // page go back to zero -- a stuck voice is exactly what those columns
+        // would otherwise keep counting.
+        Control.broadcast("panic");
+        Player.voices = 0;
+        _i = 1;
+        while (_i <= 16) {
+            Mix.active.set(_i, 0);
+            _i += 1;
+        }
+        Set.dirty = 1;
+        return;
+    }
+    if (_sk == "m") {
+        if (Player.metronome == 1) {
+            Player.metronome = 0;
+        } else {
+            Player.metronome = 1;
+        }
+        Set.dirty = 1;
         return;
     }
     if (_sk == "s") {
@@ -108,6 +366,8 @@ private void settingsPoll() {
         // The debug page is a read-out, so it can be up while a song plays: it
         // takes the layer the settings page takes, and closes the page it
         // overlaps with so only one of them is ever drawing.
+        Piano.fullClear = 1;
+        Piano.hudDirty = 1;
         if (Set.debug == 1) {
             Set.debug = 0;
         } else {
@@ -117,56 +377,556 @@ private void settingsPoll() {
         Set.dirty = 1;
         return;
     }
+    if (_sk == "f") {
+        settingsFilter(1);
+        return;
+    }
+    if (_sk == "v") {
+        settingsView();
+        return;
+    }
+    if (_sk == "b") {
+        settingsBlack();
+        return;
+    }
+    if (_sk == "_" && Set.open == 0) {
+        // Space is the transport's, the way it is in every player -- but only
+        // while the page is closed: there the same key flips the row under the
+        // cursor, and a page that pauses the song when you meant to turn a switch
+        // is a page you stop trusting.
+        //
+        // Pausing is `Tick.paused`, not `Tick.active`: the clock's loop leaves on
+        // `active`, which is the *end* of the performance and reopens the menu.
+        // The notes have to be told separately for the same reason `Q` tells
+        // them -- a voice is parked in a wait for its own length and knows
+        // nothing about the clock -- so they get the same release `playerStop`
+        // gives, and the music fades instead of clicking.
+        if (Tick.paused == 1) {
+            Tick.paused = 0;
+        } else {
+            Tick.paused = 1;
+            Control.broadcast("playerStop");
+        }
+        Set.dirty = 1;
+        return;
+    }
+    if ((_sk == "," || _sk == ".") && Set.open == 1) {
+        settingsSecOf(Set.cursor);
+        if (_sk == ",") {
+            _pgSec -= 1;
+        } else {
+            _pgSec += 1;
+        }
+        settingsJump(_pgSec);       // wraps at both ends
+        return;
+    }
     if (_sk == "e") {
         if (Set.open == 1) {
-            settingsClose();
+            // Enter on a number edits it; anywhere else it closes the page. The
+            // field is the only control that cannot be reached with the arrows,
+            // and "type the value" is what a reader expects Enter to do to a
+            // number anyway.
+            settingsKind(Set.cursor);
+            if (_pgKind == 2) {
+                settingsEditOpen(Set.cursor);
+            } else {
+                settingsClose();
+            }
         }
         return;
     }
-    // The rest only mean something on the page: the arrows and space are not
-    // part of playing a song.
+    // With the page closed the up and down arrows are the *camera's*: they tilt
+    // the picture, which lifts the far end of the roll (and the horizon with
+    // it) without moving the keys -- more room for the notes before they
+    // overlap, which is what a dense song wants.
     if (Set.open == 0) {
+        if (_sk == "u") {
+            Piano.tilt += Piano.tiltStep;
+        } elif (_sk == "d") {
+            Piano.tilt -= Piano.tiltStep;
+        }
+        if (Piano.tilt < 0.5) {
+            Piano.tilt = 0.5;
+        }
+        if (Piano.tilt > 2.5) {
+            Piano.tilt = 2.5;
+        }
+        return;
+    }
+    if (Set.open == 1 && Set.drop > 0) {
+        // The panel has the arrows: they walk its options, enter takes one and
+        // escape puts it away.
+        settingsOptions(Set.drop);
+        if (_sk == "u") {
+            Set.dropIw -= 1;
+            if (Set.dropIw < 0) {
+                Set.dropIw = _pgCnt - 1;
+            }
+            Set.dirty = 1;
+        } elif (_sk == "d") {
+            Set.dropIw += 1;
+            if (Set.dropIw >= _pgCnt) {
+                Set.dropIw = 0;
+            }
+            Set.dirty = 1;
+        } elif (_sk == "e") {
+            settingsOptSet(Set.drop, Set.dropIw);
+            settingsDropClose();
+        } elif (_sk == "esc") {
+            settingsDropClose();
+        }
         return;
     }
     if (_sk == "u") {
-        Set.cursor -= 1;
-        if (Set.cursor < 1) {
-            Set.cursor = Set.rows;
-        }
-        Set.dirty = 1;
+        settingsStep(-1);
     } elif (_sk == "d") {
-        Set.cursor += 1;
-        if (Set.cursor > Set.rows) {
-            Set.cursor = 1;
-        }
-        Set.dirty = 1;
+        settingsStep(1);
     } elif (_sk == "l") {
         settingsAdjust(-1);
     } elif (_sk == "r") {
         settingsAdjust(1);
     } elif (_sk == "_") {
-        settingsToggle();
+        settingsToggle(0);
     }
 }
 
-// The three numbers step by a tenth of their range and stop at the ends: a
-// horizon of one tick or ten thousand is a blank screen either way.
+// OFF <-> AUDIO <-> FULL, one step per press (and one broadcast: a re-plan of a
+// big song is a pass over its event stream, so it is not something to do twice
+// for a single key). `refilter` is what makes the new mode true of the song that
+// is already loaded -- it rewrites the falling-note table from the event stream,
+// so the change is visible at once instead of at the next load.
+private void settingsFilter(dir) {
+    settingsFilterTo(Player.filter + dir);
+}
+
+// The same change, to a named mode rather than "one step": the dropdown picks
+// one of three, and stepping towards it would land on the wrong one whenever the
+// pick is two steps away.
+private void settingsFilterTo(mode) {
+    Player.filter = mode;
+    if (Player.filter > 2) {
+        Player.filter = 0;
+    }
+    if (Player.filter < 0) {
+        Player.filter = 2;
+    }
+    Set.dirty = 1;
+    if (Player.EvKind.length() > 0) {
+        Control.broadcast("Music.refilter");
+    }
+    Piano.drawn = -1;
+}
+
+// The page is written as three sections of rows, laid out the way a settings
+// window lays out: a sidebar that names the sections and a pane that lists the
+// rows of the one the cursor is in. The sidebar is also where the song and the
+// build are named, because a page that covers the whole stage hides the HUD that
+// usually says what is loaded.
+//
+// The pane scrolls. Fifteen rows at thirty pixels are taller than the 244 the
+// pane has, so the cursor's row is brought into view on every move, and the pane
+// itself is a scroll surface -- press and drag it. The rows outside the viewport
+// are not clipped stroke by stroke: the pane paints its header and footer bands
+// *over* the list after the rows are drawn, which is a stencil of exactly the
+// part a scroll view would show.
+//
+// Row ids are also their positions, and the sections are contiguous runs of them
+// (1..5, 6..11, 12..15), so the section of the cursor is three compares and a
+// click on a row is one division.
+
+private _pgX;                      // the pointer, in design pixels
+private _pgY;
+private _pgCtl;                    // the control part under it: 1 pencil, 2/3
+private _pgKind;                   // 1 a dropdown, 2 a number
+private _pgHit;                    // what `settingsHitCtl` found
+private _pgCnt;                    // options in a dropdown
+private _pgOpt;                    // ... and the current one, 0-based
+private _pgVw;                     // the value's width
+private _pgVx;                     // where the value starts
+private _pgUpX;                    // the icons' left edges
+private _pgDownX;
+private _pgPencilX;
+private _pgK;                      // the key being typed
+private _pgV;                      // the number a field was committed with
+private _pgS;                      // a string being rebuilt
+private _pgI2;                     // a counter that is not the panel's
+private _pgC;                      // a panel row's top
+private _pgA;                      // the panel's top and bottom
+private _pgB;
+private _pgOut;                    // `settingsCtlInk`'s result
+private _pgBack;                   // 1 while the pointer is on the back button
+private _pgN;                      // a row, a counter
+private _pgI;                      // a sidebar item
+private _pgPaint;                  // 1 when this frame should paint the page
+private _pgTop;                    // a row's top edge, in design pixels
+private _pgSec;                    // the section the cursor is in, 1..3
+private _pgH;                      // the pane's height, its page size
+private _pgD;                      // the distance a glide has to cover
+private _pgT;                      // ... and how far along it is, 0..1
+private _pgU;                      // 1 - _pgT, for the ease
+private _pgInk;                    // the label colour of the row being drawn
+private _pgLab;                    // the row's label, kept out of `_s1`: the
+private _pgVal;                    // value formatter writes `_s1` itself
+
+// The section a row belongs to.
+private void settingsSecOf(n) { // warp
+    _pgSec = 3;
+    if (n <= 5) {
+        _pgSec = 1;
+    } elif (n <= 11) {
+        _pgSec = 2;
+    } elif (n >= 16) {
+        _pgSec = 4;             // TRANSPORT: the two rows that move time itself
+    }
+}
+
+// The first row of a section -- where clicking its name in the sidebar goes.
+private void settingsJump(sec) { // warp
+    _pgSec = sec;
+    if (_pgSec < 1) {
+        _pgSec = 4;
+    }
+    if (_pgSec > 4) {
+        _pgSec = 1;
+    }
+    if (_pgSec == 1) {
+        Set.cursor = 1;
+    } elif (_pgSec == 2) {
+        Set.cursor = 6;
+    } elif (_pgSec == 3) {
+        Set.cursor = 12;
+    } else {
+        Set.cursor = 16;
+    }
+    settingsReveal();
+    Set.dirty = 1;
+}
+
+// Scroll the pane the least it can so the cursor's row is inside it: a row is
+// 30 px and the pane shows `Set.vpBot - Set.vpTop`, so a move of one row is one
+// row of scroll and a jump across the page is as many rows as it crosses.
+private void settingsReveal() { // warp
+    pageLayout();
+    _pgH = Set.vpBot - Set.vpTop;
+    _pgTop = (Set.cursor - 1) * Set.rowH;
+    if (_pgTop < Set.want) {
+        Set.want = _pgTop;
+    }
+    if (_pgTop + Set.rowH > Set.want + _pgH) {
+        Set.want = _pgTop + Set.rowH - _pgH;
+    }
+    settingsClamp();
+    settingsAim();
+}
+
+// One row up or down -- the arrows, and the wheel: TurboWarp's VM turns a wheel
+// event into a `when key pressed` hat for the up and down arrows, because it has
+// no wheel reporter, so the hats below are what a wheel notch reaches.
+private void settingsStep(dir) { // warp
+    Set.cursor += dir;
+    if (Set.cursor < 1) {
+        Set.cursor = Set.rows;
+    }
+    if (Set.cursor > Set.rows) {
+        Set.cursor = 1;
+    }
+    settingsReveal();
+    Set.dirty = 1;
+}
+
+public void settingsWheelUp(k) { // hook: when [up arrow] key pressed
+    settingsWheel(-1);
+}
+
+public void settingsWheelDown(k) { // hook: when [down arrow] key pressed
+    settingsWheel(1);
+}
+
+// The wheel, as much as a pen project can have one. TurboWarp's VM has no wheel
+// reporter -- `MouseWheel` turns a wheel event into one `when key pressed` hat
+// for the up or the down arrow -- so a notch arrives here as a hat and nothing
+// else. What it *can* be is a message instead of an arrow key: the key state is
+// set before the hat's thread runs, so a real arrow press finds its key down and
+// leaves the scrolling to the poll, while a notch finds nothing pressed.
+//
+// One notch is ten pixels of pane -- a tenth of a wheel's usual hundred-pixel
+// delta -- and the offset stays fractional: the pane glides there over a few
+// frames rather than snapping to a row boundary, which is what makes a wheel
+// feel like a scroll and not like a selection.
+private void settingsWheel(dir) { // warp
+    if (Set.open == 1 && Load.ask == 0) {
+        if (!Sensing.keyPressed("up arrow") && !Sensing.keyPressed("down arrow")) {
+            Set.want += dir * Set.wheelStep;
+            settingsClamp();
+            settingsAim();
+            Set.dirty = 1;
+        }
+    }
+}
+
+private void settingsClamp() { // warp
+    if (Set.want < 0) {
+        Set.want = 0;
+    }
+    _pgTop = Set.rows * Set.rowH - (Set.vpBot - Set.vpTop);
+    if (_pgTop < 0) {
+        _pgTop = 0;
+    }
+    if (Set.want > _pgTop) {
+        Set.want = _pgTop;
+    }
+}
+
+// A new target restarts the glide, and the same target twice does not: a wheel
+// burst sends one target a notch, and restarting from the current position each
+// time is what keeps the movement continuous instead of stuttering.
+private void settingsAim() { // warp
+    if (Set.want != Set.glideTo) {
+        Set.glideTo = Set.want;
+        Set.glideFrom = Set.scroll;
+        Set.glideAt = Sensing.timer();
+    }
+}
+
+// The pane glides to where the cursor is rather than jumping: thirty pixels in
+// one frame reads as a glitch, and the eye cannot follow which row it landed on.
+//
+// The glide is measured in *seconds*, not frames. This loop is expected to run
+// under Turbo mode at a couple of hundred frames a second, so an ease written as
+// "a third of what is left, each frame" is over in three frames -- fifteen
+// milliseconds, which is no animation at all. `Sensing.timer` is the wall clock
+// the rest of the player times itself with, so a fifth of a second is a fifth of
+// a second at 30 fps and at 180.
+private void settingsGlide() { // warp
+    _pgD = Set.want - Set.glideFrom;
+    if (Set.scroll == Set.want && Set.glideTo == Set.want) {
+        return;
+    }
+    _pgT = (Sensing.timer() - Set.glideAt) / Set.glideSec;
+    if (_pgT >= 1 || _pgT < 0) {
+        Set.scroll = Set.want;
+    } else {
+        // Ease out: fast at the start, settling at the end.
+        _pgU = 1 - _pgT;
+        Set.scroll = Set.glideFrom + _pgD * (1 - _pgU * _pgU * _pgU);
+    }
+    Set.dirty = 1;
+}
+
+// `x` and `y` in design pixels, the way `pageText` wants them. The stage's own
+// coordinates are centred, so the pointer is moved into the box and flipped: the
+// page counts down from its top edge and the stage counts up from its middle.
+private void settingsPointer() { // warp
+    pageLayout();
+    _pgX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    _pgY = (Screen.h / 2 - Sensing.mouseY) / Pte.k;
+    // What the pointer is over, if anything. A row lights up under it, and a
+    // section name does too, which is how a page with no cursor of its own says
+    // "this is a thing you can click".
+    _pgN = 0;
+    _pgI = 0;
+    if (_pgX < Set.side) {
+        // Four sections, laid out at 88 + 26 a row (see `settingsItem`). The
+        // band is the item's own 22 pixels, not the whole 26, so the gap between
+        // two names is not a click on the one above it. The count used to be
+        // three, written here as a literal, and TRANSPORT came out unclickable
+        // while the keyboard still reached it -- a tab that only responds to a
+        // key is a tab that looks broken.
+        _pgI = Operators.math("floor", (_pgY - 88) / 26) + 1;
+        if (_pgI < 1 || _pgI > 4) {
+            _pgI = 0;
+        } elif (_pgY - 88 - (_pgI - 1) * 26 > 22) {
+            _pgI = 0;
+        }
+    } elif (_pgY >= Set.vpTop && _pgY <= Set.vpBot) {
+        _pgN = Operators.math("floor", (_pgY - Set.vpTop + Set.scroll) / Set.rowH) + 1;
+        if (_pgN < 1 || _pgN > Set.rows) {
+            _pgN = 0;
+        }
+    }
+    // Which part of the row's value the pointer is on, if any: the pencil, a
+    // chevron, or a dropdown's arrow. The ink in the row is lit from this.
+    _pgBack = 0;
+    if (_pgX < Set.side && _pgY >= Screen.h - 36 && _pgY <= Screen.h - 12) {
+        _pgBack = 1;
+        _pgN = 0;
+        _pgI = 0;
+    }
+    if (_pgBack != Set.hoverBack) {
+        Set.hoverBack = _pgBack;
+        Set.dirty = 1;
+    }
+    _pgCtl = 0;
+    if (_pgN > 0) {
+        settingsHitCtl(_pgN, _pgX);
+        _pgCtl = _pgHit;
+    }
+    if (Set.drop > 0) {
+        // While a panel is open the pointer is over its options; the rows below
+        // do not light up.
+        settingsDropHit();
+        if (_pgI >= 0) {
+            Set.dropIw = _pgI;
+            Set.dirty = 1;
+        }
+        _pgN = 0;
+        _pgCtl = 0;
+    }
+    if (Set.dragMove == 1) {
+        // While the pane is being dragged the pointer is a scroll bar, not a
+        // pointer: a row lighting up under it would look like a selection.
+        _pgN = 0;
+        _pgI = 0;
+    }
+    if (_pgN != Set.hover || _pgI != Set.hoverSec || _pgCtl != Set.hoverCtl) {
+        Set.hover = _pgN;
+        Set.hoverSec = _pgI;
+        Set.hoverCtl = _pgCtl;
+        Set.dirty = 1;
+    }
+}
+
+// A press that ends where it started is a click; a press that moves is a scroll.
+// Three design pixels of slack, because a click on a trackpad is never perfectly
+// still -- and a mode that turned every click into a two-pixel scroll would be a
+// page where nothing is ever selected.
+private void settingsMouse() { // warp
+    settingsPointer();
+    if (Sensing.mouseDown()) {
+        if (Set.drag == 1) {
+            _pgN = _pgY - Set.dragY;
+            if (_pgN > 3 || _pgN < -3 || Set.dragMove == 1) {
+                Set.dragMove = 1;
+                // Dragging up pulls the list up -- later rows -- so the offset
+                // moves against the pointer.
+                Set.scroll = Set.dragS - _pgN;
+                settingsClamp();
+                Set.want = Set.scroll;
+                Set.glideTo = Set.want;    // a drag is not a glide
+                Set.dirty = 1;
+            }
+        } else {
+            Set.drag = 1;
+            Set.dragY = _pgY;
+            Set.dragS = Set.scroll;
+            Set.dragMove = 0;
+        }
+    } else {
+        if (Set.drag == 1) {
+            Set.drag = 0;
+            if (Set.dragMove == 0) {
+                settingsClick();
+            }
+        }
+    }
+}
+
+private void settingsClick() { // warp
+    settingsPointer();
+    if (Set.drop > 0) {
+        // A click outside the panel closes it; one on an option takes it.
+        settingsDropHit();
+        if (_pgI >= 0) {
+            settingsOptSet(Set.drop, _pgI);
+            settingsDropClose();
+        } else {
+            settingsDropClose();
+        }
+        return;
+    }
+    if (_pgX < Set.side && _pgY >= Screen.h - 36) {
+        settingsClose();
+        return;
+    }
+    if (_pgX < Set.side) {
+        // `settingsPointer` has already worked out which name is under the
+        // pointer, including the band checks that keep the gaps between them
+        // from being clicks. This block used to recompute it with its own copy
+        // of the geometry -- and its own `<= 3` -- which is how TRANSPORT came
+        // out drawn and reachable by key but unclickable: two implementations
+        // of "where is item four", one of them older.
+        if (_pgI >= 1) {
+            settingsJump(_pgI);
+        }
+        return;
+    }
+    if (_pgY < Set.vpTop || _pgY > Set.vpBot) {
+        return;
+    }
+    _pgN = Operators.math("floor", (_pgY - Set.vpTop + Set.scroll) / Set.rowH) + 1;
+    if (_pgN >= 1 && _pgN <= Set.rows) {
+        Set.cursor = _pgN;
+        Set.dirty = 1;
+        if (Set.edit > 0 && Set.edit != _pgN) {
+            Set.edit = 0;              // a click elsewhere leaves the field
+        }
+        settingsHitCtl(_pgN, _pgX);
+        if (_pgHit == 1) {
+            settingsEditOpen(_pgN);
+        } elif (_pgHit == 4) {
+            settingsDropOpen(_pgN);
+        } elif (_pgHit == 2) {
+            settingsAdjust(-1);
+        } elif (_pgHit == 3) {
+            settingsAdjust(1);
+        }
+    }
+}
+
+// 3D or flat.
+private void settingsView() {
+    // The three-view cycle: 3D -> 2D -> DAW -> 3D. The last step is a *request*
+    // (`dawAsk`), never a switch, so the keyboard cannot walk around the gates
+    // the pointer has to pass either.
+    if (Daw.on == 1) {
+        dawLeave();
+        return;
+    }
+    if (Set.view == 1) {
+        dawAsk();
+        return;
+    }
+    Set.view = 1;
+    Piano.drawn = -1;
+    Piano.fullClear = 1;
+    Piano.hudDirty = 1;
+    Piano.hudAt = -100;
+    Set.dirty = 1;
+}
+
+// BLACK MIDI mode on or off. Nothing to re-plan: the loader's voice ids and the
+// note table are the same either way, and `dispatch` decides per note which
+// machine plays it. Turning it on while a song plays therefore takes effect at
+// the next note, which is what a switch should do.
+private void settingsBlack() {
+    Player.black = 1 - Player.black;
+    Set.dirty = 1;
+    Piano.drawn = -1;
+}
+
+// The camera and the mix step by fixed amounts and stop at the ends: a horizon of
+// one tick or ten thousand is a blank screen, and a pan past the edge is a
+// channel that is simply gone.
 private void settingsAdjust(dir) {
+    // Every row of the VIEW section changes the whole picture, and the picture is
+    // behind the page -- so the frame gate has to be told to draw a fresh one
+    // when the page closes, or a knob looks dead until the next tick.
+    settingsSecOf(Set.cursor);
+    if (_pgSec == 1) {
+        Piano.drawn = -1;
+        Piano.fullClear = 1;
+        Piano.hudDirty = 1;
+        Piano.hudAt = -100;
+    }
     if (Set.cursor == 1) {
-        Piano.horizon += dir * 10;
-        if (Piano.horizon < 20) {
-            Piano.horizon = 20;
-        }
-        if (Piano.horizon > 1000) {
-            Piano.horizon = 1000;
-        }
+        settingsView();
     } elif (Set.cursor == 2) {
-        Piano.depth += dir * 50;
-        if (Piano.depth < 100) {
-            Piano.depth = 100;
+        Piano.tilt += dir * Piano.tiltStep;
+        if (Piano.tilt < 0.5) {
+            Piano.tilt = 0.5;
         }
-        if (Piano.depth > 2000) {
-            Piano.depth = 2000;
+        if (Piano.tilt > 2.5) {
+            Piano.tilt = 2.5;
         }
     } elif (Set.cursor == 3) {
         Piano.fov += dir * 10;
@@ -176,7 +936,38 @@ private void settingsAdjust(dir) {
         if (Piano.fov > 400) {
             Piano.fov = 400;
         }
-    } elif (Set.cursor == 8) {
+        // The picture is stretched to the stage, so the FOV is capped by the
+        // stage height: a key's front edge is `fov^2/180` below the centre and
+        // must stay on screen. At the 480 x 360 design size that is 176, which
+        // is why the old 400 maximum could push the keyboard off the bottom.
+        _sf = (Screen.h / 2 + Screen.oy - 8) * 180 / Screen.sy;
+        if (_sf > 0) {
+            _sf = Operators.math("sqrt", _sf);
+            if (Piano.fov > _sf) {
+                Piano.fov = Operators.math("floor", _sf);
+            }
+        }
+    } elif (Set.cursor == 4) {
+        Piano.horizon += dir * 10;
+        if (Piano.horizon < 20) {
+            Piano.horizon = 20;
+        }
+        if (Piano.horizon > 1000) {
+            Piano.horizon = 1000;
+        }
+    } elif (Set.cursor == 5) {
+        Piano.depth += dir * 50;
+        if (Piano.depth < 100) {
+            Piano.depth = 100;
+        }
+        if (Piano.depth > 2000) {
+            Piano.depth = 2000;
+        }
+    } elif (Set.cursor == 6) {
+        settingsFilter(dir);
+    } elif (Set.cursor == 7) {
+        settingsBlack();
+    } elif (Set.cursor == 13) {
         Mix.master += dir * 5;
         if (Mix.master < 0) {
             Mix.master = 0;
@@ -185,7 +976,7 @@ private void settingsAdjust(dir) {
             Mix.master = 100;
         }
         Mix.epoch += 1;
-    } elif (Set.cursor == 9) {
+    } elif (Set.cursor == 14) {
         Mix.masterPan += dir * 10;
         if (Mix.masterPan < -100) {
             Mix.masterPan = -100;
@@ -194,8 +985,22 @@ private void settingsAdjust(dir) {
             Mix.masterPan = 100;
         }
         Mix.epoch += 1;
-    } elif (Set.cursor == 10) {
-        Mix.masterPitch += dir * 10;
+    } elif (Set.cursor == 17) {
+        // Five percent a press: a practice speed is set by ear, and 5% is the
+        // smallest step a reader can hear. Whole percent, so the row cannot
+        // drift into 99.99999999 on a long session.
+        Set.speed += dir * 5;
+        if (Set.speed < 50) {
+            Set.speed = 50;
+        }
+        if (Set.speed > 150) {
+            Set.speed = 150;
+        }
+    } elif (Set.cursor == 15) {
+        // A tenth of a semitone a press, not a whole one: the row is how a
+        // song is tuned to a recording, and a semitone jumps straight past the
+        // pitch it wants.
+        Mix.masterPitch += dir;
         if (Mix.masterPitch < -1200) {
             Mix.masterPitch = -1200;
         }
@@ -206,64 +1011,157 @@ private void settingsAdjust(dir) {
     } else {
         // A switch changes on either arrow as well as on space: a list of
         // booleans where left and right do nothing is a page that looks broken.
-        settingsToggle();
+        // The *direction* still matters to a switch with more than two values,
+        // which is why it is passed on: left is the previous setting, right the
+        // next one.
+        settingsToggle(dir);
     }
     Set.dirty = 1;
 }
 
-private void settingsToggle() {
-    if (Set.cursor == 4) {
-        Set.sound = 1 - Set.sound;
-    } elif (Set.cursor == 5) {
-        Set.glow = 1 - Set.glow;
-    } elif (Set.cursor == 6) {
-        Set.keys = 1 - Set.keys;
+private void settingsToggle(dir) {
+    // Space is "next": the arrows name a direction, the space bar does not.
+    _d = dir;
+    if (_d == 0) {
+        _d = 1;
+    }
+    if (Set.cursor == 1) {
+        settingsView();
     } elif (Set.cursor == 7) {
-        Set.hud = 1 - Set.hud;
+        settingsBlack();
+    } elif (Set.cursor == 8) {
+        Set.glow = 1 - Set.glow;
+    } elif (Set.cursor == 9) {
+        Set.keys = 1 - Set.keys;
+    } elif (Set.cursor == 10) {
+        // OFF -> SHORT -> FULL, one step in the arrow's own direction and
+        // wrapping at both ends: the right arrow is "more HUD", the left one is
+        // "less". Both used to advance, so the left arrow from SHORT went *up*
+        // to FULL.
+        Set.hud += _d;
+        if (Set.hud > 2) {
+            Set.hud = 0;
+        }
+        if (Set.hud < 0) {
+            Set.hud = 2;
+        }
+        // SHORT and FULL are different strip heights, so the old one has to be
+        // cleared as well as repainted -- and the new height has to be in place
+        // *before* that clear, or the last three lines of a FULL block sit
+        // outside the strip `clearStage` keeps and flash.
+        Piano.hudAt = -100;
+        Piano.fullClear = 1;
+        hudStrip();
+    } elif (Set.cursor == 11) {
+        Player.metronome = 1 - Player.metronome;
+    } elif (Set.cursor == 12) {
+        Set.sound = 1 - Set.sound;
+    } elif (Set.cursor == 16) {
+        Set.repeat = 1 - Set.repeat;
     }
     Set.dirty = 1;
 }
 
 private void settingsLabel(n) {
     if (n == 1) {
-        Term.text = "HORIZON (TICKS)";
+        tr("View", "视图");
+        Term.text = _tr;
     } elif (n == 2) {
-        Term.text = "DEPTH (UNITS)";
+        tr("Tilt", "倾斜");
+        Term.text = _tr;
     } elif (n == 3) {
-        Term.text = "FOV";
+        tr("^FOV (Zoom)", "^FOV (缩放)");
+        Term.text = _tr;
     } elif (n == 4) {
-        Term.text = "SOUND MODE";
+        tr("Horizon (Ticks)", "地平线 (Tick)");
+        Term.text = _tr;
     } elif (n == 5) {
-        Term.text = "GLOW ON NOTE-ON";
+        tr("Depth (Units)", "深度 (单位)");
+        Term.text = _tr;
     } elif (n == 6) {
-        Term.text = "KEYBOARD";
+        tr("Filter", "滤镜");
+        Term.text = _tr;
     } elif (n == 7) {
-        Term.text = "HUD";
+        tr("Black ^MIDI", "黑 ^MIDI");
+        Term.text = _tr;
     } elif (n == 8) {
-        Term.text = "VOLUME";
+        tr("Note Glow", "音符发光");
+        Term.text = _tr;
     } elif (n == 9) {
-        Term.text = "PAN";
+        tr("Keyboard", "键盘");
+        Term.text = _tr;
+    } elif (n == 10) {
+        tr("^HUD", "^HUD");
+        Term.text = _tr;
+    } elif (n == 11) {
+        tr("Metronome", "节拍器");
+        Term.text = _tr;
+    } elif (n == 12) {
+        tr("Sound Mode", "音源模式");
+        Term.text = _tr;
+    } elif (n == 13) {
+        tr("Volume", "音量");
+        Term.text = _tr;
+    } elif (n == 14) {
+        tr("Pan", "声像");
+        Term.text = _tr;
+    } elif (n == 15) {
+        tr("Pitch (Semitones)", "音高 (半音)");
+        Term.text = _tr;
+    } elif (n == 16) {
+        tr("Repeat", "循环");
+        Term.text = _tr;
     } else {
-        Term.text = "PITCH (SEMITONES)";
+        tr("Speed (Percent)", "速度 (百分比)");
+        Term.text = _tr;
     }
 }
 
 private void settingsValue(n) {
     if (n == 1) {
-        Term.text = join("", Piano.horizon);
+        // The DAW is asked *first*, because it is the only one of the three that
+        // is not `Set.view` in disguise: `Set.view` is 2 there, and 2 has no
+        // other meaning -- so a row that read it would say "3D" over a DAW
+        // screen, which is what it did until this branch stopped being dead code
+        // behind an `elif (n == 1)` that could never run.
+        Term.text = "^3D";
+        if (Daw.on == 1) {
+            Term.text = "^DAW";
+        } elif (Set.view == 1) {
+            Term.text = "^2D";
+        }
     } elif (n == 2) {
-        Term.text = join("", Piano.depth);
+        // One decimal, always: the row steps by a fifth of a unit and a rounded
+        // whole number would show the same text twice.
+        Term.text = join(Operators.math("floor", Piano.tilt),
+                         join(".", Operators.round(Piano.tilt * 10) % 10));
     } elif (n == 3) {
         Term.text = join("", Piano.fov);
     } elif (n == 4) {
+        Term.text = join("", Piano.horizon);
+    } elif (n == 5) {
+        Term.text = join("", Piano.depth);
+    } elif (n == 6) {
+        // The three modes, spelled out: OFF, AUDIO (sound is filtered, the
+        // picture is not) and FULL (the picture is thinned too).
+        filterTr(Player.filter);
+        Term.text = _tr;
+    } elif (n == 7) {
+        sTr("OFF", "关闭");
+        if (Player.black == 1) {
+            sTr("ON", "开启");
+        }
+        Term.text = _s1;
+    } elif (n == 12) {
         if (Set.sound == 1) {
             Term.text = "SCRATCH";
         } else {
-            Term.text = "DEFAULT";
+            sTr("DEFAULT", "默认");
+            Term.text = _s1;
         }
-    } elif (n == 8) {
+    } elif (n == 13) {
         Term.text = join("", Mix.master);
-    } elif (n == 9) {
+    } elif (n == 14) {
         // "L20" / "C" / "R35", the way a mixer writes it: a bare negative
         // number beside a VOLUME row reads as something broken.
         _s1 = "C";
@@ -274,85 +1172,901 @@ private void settingsValue(n) {
             _s1 = join("R", Operators.round(Mix.masterPan));
         }
         Term.text = _s1;
-    } elif (n == 10) {
-        // Tenths to whole semitones, with a sign: 0 is "0", not "+0".
-        _s1 = join("", Operators.round(Mix.masterPitch / 10));
+    } elif (n == 15) {
+        // Tenths to semitones with one decimal, and a sign: the row steps by a
+        // tenth, so a rounded whole number would show the same text twice and the
+        // page would look broken. 0 is "0.0", not "+0.0".
+        // No scratch variable here: `_s2` still holds the row's padded label,
+        // which `settingsLine` joins this value onto -- writing the number into
+        // it printed "2" where "Pitch (Semitones)" belongs.
+        _s1 = join(floor(abs(Mix.masterPitch) / 10),
+                   join(".", Operators.round(abs(Mix.masterPitch)) % 10));
         if (Mix.masterPitch > 0) {
             _s1 = join("+", _s1);
         }
+        if (Mix.masterPitch < 0) {
+            _s1 = join("-", _s1);
+        }
         Term.text = _s1;
+    } elif (n == 17) {
+        // A percent sign, because a bare 100 beside a stepper reads as a tick
+        // count or a voice budget. The value itself stays a number so the pencil
+        // can type into it.
+        Term.text = join(Set.speed, "%");
     } else {
-        _s1 = "OFF";
-        if (n == 5 && Set.glow == 1) {
-            _s1 = "ON";
+        sTr("OFF", "关闭");
+        if (n == 8 && Set.glow == 1) {
+            sTr("ON", "开启");
         }
-        if (n == 6 && Set.keys == 1) {
-            _s1 = "ON";
+        if (n == 9 && Set.keys == 1) {
+            sTr("ON", "开启");
         }
-        if (n == 7 && Set.hud == 1) {
-            _s1 = "ON";
+        if (n == 11 && Player.metronome == 1) {
+            sTr("ON", "开启");
+        }
+        if (n == 16 && Set.repeat == 1) {
+            sTr("ON", "开启");
+        }
+        if (n == 10) {
+            // HUD is a three-value switch now: the full block costs seven times
+            // the whole 3D scene in pen strokes, so SHORT is the default and
+            // FULL is the old five lines.
+            if (Set.hud == 0) {
+                sTr("OFF", "关闭");
+            } elif (Set.hud == 1) {
+                sTr("SHORT", "简短");
+            } else {
+                sTr("FULL", "完整");
+            }
         }
         Term.text = _s1;
     }
 }
 
-// One row of the page: marker, label, value, and a bar behind the selected one.
-// The selected row is drawn in white on the bar; the rest in a grey that still
-// reads on the paper.
-private void settingsLine(n) { // warp
-    _s2 = "   ";
-    if (Set.cursor == n) {
-        _s2 = " > ";
-    }
-    settingsLabel(n);
-    _s1 = Term.text;
-    termPad(join(_s2, _s1), 26);
-    _s2 = Term.text;
-    settingsValue(n);
-    _s1 = Term.text;
-    termRight(_s1, 12);
-    termPad(join(_s2, Term.text), 50);
-    _s1 = Term.text;
-    if (Set.cursor == n) {
-        termBar(4, 4 + n, 52, "#1e3347");
-        termInk("#ffffff");
+// The way out, for a reader with no keyboard: the sidebar's footer is a button,
+// not a hint. It says the key too, because the reader who *does* have a keyboard
+// should not have to find that out from the documentation.
+private void settingsBack() { // warp
+    _pgTop = Screen.h - 36;
+    if (Set.hoverBack == 1) {
+        pageFill("#1b2531", 8, _pgTop, Set.side - 8, _pgTop + 24);
+        pageRule("#4da3ff", 8, _pgTop, 8, _pgTop + 24, 3);
+        _pgInk = "#ffffff";
     } else {
-        termInk("#9fb2c4");
+        pageFill("#151b25", 8, _pgTop, Set.side - 8, _pgTop + 24);
+        _pgInk = "#9fb2c4";
     }
-    termWriteAt(5, 4 + n, _s1);
+    pageArrowLeft(13, _pgTop + 13, _pgInk);
+    if (Home.open == 1) {
+        // Opened from the menu: the way back is the menu.
+        tr("Back To Menu", "返回菜单");
+        pageText(_tr, 25, _pgTop + 16, _pgInk, 0.7);
+    } else {
+        tr("Back to |Player", "返回播放器");
+        pageText(_tr, 25, _pgTop + 16, _pgInk, 0.7);
+    }
+    pageTextRight("(S)", Set.side - 12, _pgTop + 16, "#5f7186", 0.7);
+}
+
+// The way in, for the same reader: three sliders in the stage's top-right
+// corner, over the scene. Drawn from the 3D loop every repaint (see
+// `settingsIconDraw`), so it is there whenever the page is not.
+private void settingsIconPoll() { // warp
+    if (Set.open == 1 || Home.open == 1 || Set.debug == 1) {
+        Set.iconOn = 0;
+        Set.iconDown = 0;
+        return;
+    }
+    pageLayout();
+    _pgX = Sensing.mouseX + Screen.w / 2;
+    _pgY = Screen.h / 2 - Sensing.mouseY;
+    _pgI = 0;
+    if (_pgX > Screen.w - 46 && _pgY > 8 && _pgY < 46) {
+        _pgI = 1;
+    }
+    Set.iconOn = _pgI;
+    if (Sensing.mouseDown()) {
+        if (_pgI == 1) {
+            Set.iconDown = 1;
+        }
+    } elif (Set.iconDown == 1) {
+        // Open on the release, and only if the release is still on the icon:
+        // pressing the corner and letting go somewhere else is a drag, not a
+        // click.
+        Set.iconDown = 0;
+        if (_pgI == 1) {
+            settingsOpen();
+        }
+    }
+}
+
+// Three sliders: a line with a knob on it, three times, six pixels apart. A gear
+// at this size -- eighteen pixels, drawn in pen strokes -- is a smudge, and the
+// sliders are the setting icon every phone already uses.
+private void settingsIconDraw() { // warp
+    if (Home.open == 1 || Set.debug == 1 || Daw.on == 1) {
+        // The menu and the read-out own the layer, and a corner icon drawn into
+        // them would sit in the middle of their text. The DAW is the same case
+        // for a different reason: its own bar carries the view switch, and a gear
+        // over the transport is a second control in the same corner.
+        return;
+    }
+    pageLayout();
+    _pgX = Screen.w - 26;
+    _pgY = 26;
+    if (Set.iconOn == 1) {
+        pageFill("#1b2531", _pgX - 15, _pgY - 15, _pgX + 15, _pgY + 15);
+        pageRule("#4da3ff", _pgX - 15, _pgY - 15, _pgX - 15, _pgY + 15, 2);
+        _pgInk = "#ffffff";
+    } else {
+        pageFill("#12171f", _pgX - 15, _pgY - 15, _pgX + 15, _pgY + 15);
+        _pgInk = "#9fb2c4";
+    }
+    pageRule(_pgInk, _pgX - 9, _pgY - 6, _pgX + 9, _pgY - 6, 1.2);
+    pageFill(_pgInk, _pgX + 2, _pgY - 9, _pgX + 6, _pgY - 3);
+    pageRule(_pgInk, _pgX - 9, _pgY, _pgX + 9, _pgY, 1.2);
+    pageFill(_pgInk, _pgX - 5, _pgY - 3, _pgX - 1, _pgY + 3);
+    pageRule(_pgInk, _pgX - 9, _pgY + 6, _pgX + 9, _pgY + 6, 1.2);
+    pageFill(_pgInk, _pgX + 1, _pgY + 3, _pgX + 5, _pgY + 9);
+}
+
+// The song's name, which is usually longer than the sidebar is wide. Cutting it
+// to "Counting Stars - Z Rep..." was the honest thing a static line can do, and
+// it still loses the one word that tells two songs apart. So it marquees, the way
+// a file name does on a phone:
+//
+//   hold at the start for two seconds, scroll left by the whole name plus a gap,
+//   stop, hold again, repeat
+//
+// Two copies of the name are drawn a gap apart, so the second one has taken the
+// first one's place when the cycle comes round and the loop has no seam. Time,
+// not frames: under Turbo at 180 fps a scroll counted in frames is over before
+// the eye catches it.
+private void settingsTitle() { // warp
+    if (Set.marqW == 0) {
+        pageWidth(join("#", Song.title), 0.78);
+        Set.marqW = Pte.w;
+    }
+    _pgW = Set.marqW;
+    _pgH = Set.side - 20;
+    Set.marq = 0;
+    if (_pgW <= _pgH) {
+        pageText(join("#", Song.title), 16, Screen.h - 86, "#8b9bad", 0.78);
+        return;
+    }
+    Set.marq = 1;
+    settingsMarqueeX();
+    _pgX = 16 - _pgOut;
+    pageText(join("#", Song.title), _pgX, Screen.h - 86, "#8b9bad", 0.78);
+    pageText(Song.title, _pgX + _pgW + Set.marqGap, Screen.h - 86, "#8b9bad", 0.78);
+    // The left margin is not a window: the name that has scrolled out of the
+    // column is painted over rather than left lying on the panel. (The right
+    // edge is already clipped by the pane's own fill.)
+    pageFill("#12161d", 0, Screen.h - 100, 16, Screen.h - 82);
+}
+
+// How far into the scroll the name is, in design pixels, from the wall clock.
+private void settingsMarqueeX() { // warp
+    _pgT = 2 + (Set.marqW + Set.marqGap) / Set.marqSpeed;
+    _pgT = (Sensing.timer() - Set.marqAt) % _pgT;
+    _pgOut = 0;
+    if (_pgT > 2) {
+        _pgOut = (_pgT - 2) * Set.marqSpeed;
+    }
+}
+
+// The marquee's own frame tick: one repaint per pixel of scroll, not one per
+// frame. A full page is five milliseconds of pen, and at 180 frames a second
+// that is the whole budget for a line of text moving at walking pace. It only
+// *reads* the clock -- drawing here painted the name on top of the pane, because
+// the poll runs after the frame's paint.
+private void settingsMarqueeTick() { // warp
+    if (Set.marq == 1) {
+        settingsMarqueeX();
+        _pgX = 16 - _pgOut;
+        if (Operators.round(_pgX) != Set.marqX) {
+            Set.marqX = Operators.round(_pgX);
+            Set.dirty = 1;
+        }
+    }
+}
+
+// One section of the sidebar, by name, with the one the cursor is in marked.
+private void settingsItem(n, name) { // warp
+    _pgTop = 88 + (n - 1) * 26;
+    settingsSecOf(Set.cursor);
+    if (_pgSec == n) {
+        pageFill("#1c2531", 8, _pgTop, Set.side - 8, _pgTop + 22);
+        pageRule("#4da3ff", 8, _pgTop, 8, _pgTop + 22, 3);
+        _pgInk = "#f2f6fa";
+    } elif (Set.hoverSec == n) {
+        pageFill("#191f2a", 8, _pgTop, Set.side - 8, _pgTop + 22);
+        _pgInk = "#c3ccd6";
+    } else {
+        _pgInk = "#8b9bad";
+    }
+    pageText(name, 28, _pgTop + 15, _pgInk, 0.95);
+}
+
+// ---- the value controls ----------------------------------------------------
+//
+// A value is not a string any more, it is a control: a row whose value is one of
+// a short list gets a dropdown, and a row whose value is a number gets a stepper
+// -- a pencil to type into, a chevron each way to nudge it. A row of text that
+// happens to change when you press the arrows is a row you have to learn; a row
+// with a control on it is one you can see.
+//
+// Everything about a control -- which kind it is, how wide its value is, where
+// its chevrons and pencil sit -- is derived in `settingsCtl`, and the *same*
+// call does it for the drawing and for the click. Two implementations of "where
+// is the up arrow" is one implementation too many: they drift, and then the row
+// you click is the row above the one that changes.
+
+private void settingsKind(n) { // warp
+    // 1: a list of options. 2: a number with a pencil and two chevrons.
+    _pgKind = 1;
+    if (n == 2 || n == 3 || n == 4 || n == 5 || n == 13 || n == 14 || n == 15 || n == 17) {
+        _pgKind = 2;
+    }
+}
+
+// Measure the row's value and place the control's parts, in design pixels. Icons
+// are 8 x 5 (chevrons) and 10 x 8 (the pencil), and the group is right-aligned to
+// the pane's content edge.
+private void settingsCtl(n) { // warp
+    settingsKind(n);
+    settingsValue(n);
+    _pgVal = Term.text;
+    pageWidth(_pgVal, 0.95);
+    _pgVw = Pte.w;
+    _pgUpX = Pte.right - 18;
+    if (_pgKind == 1) {
+        _pgDownX = _pgUpX;
+        _pgVx = _pgDownX - 6 - _pgVw;
+    } else {
+        _pgVx = _pgUpX - 6 - _pgVw;
+        _pgDownX = _pgVx - 6 - 8;
+        _pgPencilX = _pgDownX - 8 - 10;
+    }
+}
+
+// The distance from a design x to the control part under it, or 0 for none.
+// 1 pencil, 2 the down chevron, 3 the up chevron, 4 a dropdown's chevron.
+private void settingsHitCtl(n, x) { // warp
+    settingsCtl(n);
+    _pgHit = 0;
+    // A dropdown has one chevron and a stepper has two, and they sit at the same
+    // x on the right edge -- so the kind is decided first. (The first version
+    // tested the parts in one chain and let the dropdown's chevron answer "down",
+    // which stepped a value the reader only meant to open.)
+    if (_pgKind == 1) {
+        if (x >= _pgDownX - 5 && x < _pgDownX + 13) {
+            _pgHit = 4;
+        }
+    } else {
+        if (x >= _pgPencilX - 4 && x < _pgPencilX + 13) {
+            _pgHit = 1;
+        } elif (x >= _pgDownX - 4 && x < _pgDownX + 13) {
+            _pgHit = 2;
+        } elif (x >= _pgUpX - 4 && x < _pgUpX + 13) {
+            _pgHit = 3;
+        }
+    }
+}
+
+// The options of a dropdown row, into `_pgN` of them and `_pgOpt` (the current
+// one, 0-based), by asking the value formatter itself: a row has a dropdown when
+// its value can be spelled out as a list, and the list is the one the row would
+// take -- OFF/ON, OFF/AUDIO/FULL, 3D/2D, DEFAULT/SCRATCH.
+private void settingsOptions(n) { // warp
+    _pgCnt = 2;
+    _pgOpt = 0;
+    if (n == 1) {
+        _pgCnt = 3;
+        _pgOpt = Set.view;
+    } elif (n == 6) {
+        _pgCnt = 3;
+        _pgOpt = Player.filter;
+    } elif (n == 7) {
+        _pgOpt = Player.black;
+    } elif (n == 8) {
+        _pgOpt = Set.glow;
+    } elif (n == 9) {
+        _pgOpt = Set.keys;
+    } elif (n == 10) {
+        _pgCnt = 3;
+        _pgOpt = Set.hud;
+    } elif (n == 11) {
+        _pgOpt = Player.metronome;
+    } elif (n == 16) {
+        _pgOpt = Set.repeat;
+    } else {
+        _pgOpt = Set.sound;                // 12, SOUND MODE
+    }
+}
+
+private void settingsOptText(n, i) { // warp
+    sTr("OFF", "关闭");
+    if (i == 1) {
+        sTr("ON", "开启");
+    }
+    Term.text = _s1;
+    if (n == 1) {
+        Term.text = "3D";
+        if (i == 1) {
+            Term.text = "2D";
+        }
+        if (i == 2) {
+            Term.text = "DAW";
+        }
+    } elif (n == 6) {
+        filterTr(i);
+        Term.text = _tr;
+    } elif (n == 10) {
+        sTr("OFF", "关闭");
+        if (i == 1) {
+            sTr("SHORT", "简短");
+        }
+        if (i == 2) {
+            sTr("FULL", "完整");
+        }
+        Term.text = _s1;
+    } elif (n == 12) {
+        if (i == 0) {
+            sTr("DEFAULT", "默认");
+        } else {
+            sTr("SCRATCH", "SCRATCH");
+        }
+        Term.text = _s1;
+    }
+}
+
+// `sTr` is `tr` for the callers that keep their string in `_s1`: a filter mode,
+// a switch, the name of a sound source. Two literals, one branch.
+private void sTr(en, zh) { // warp
+    tr(en, zh);
+    _s1 = _tr;
+}
+
+// The filter's own three names, by index: the list is the English one, and this
+// is the pair of strings a reader of either language sees.
+private void filterTr(i) { // warp
+    tr("OFF", "关闭");
+    if (i == 1) {
+        tr("AUDIO", "音频");
+    }
+    if (i == 2) {
+        tr("FULL", "完整");
+    }
+}
+
+// Pick option `i` of row `n`: the value changes, and the thing that has to
+// happen because of it happens -- a re-plan for FILTER, a repaint for the HUD.
+private void settingsOptSet(n, i) { // warp
+    if (n == 1) {
+        // 0 and 1 are the roll's two views and switch at once; 2 is the DAW and
+        // is only a *request* -- `dawAsk` runs the gates and the dialog decides.
+        if (i == 2) {
+            if (Daw.on == 0) {
+                dawAsk();
+            }
+        } elif (i != Set.view || Daw.on == 1) {
+            if (Daw.on == 1) {
+                dawLeave();
+            }
+            Set.view = i;
+            Piano.drawn = -1;
+            Piano.fullClear = 1;
+            Piano.hudDirty = 1;
+            Piano.hudAt = -100;
+            Set.dirty = 1;
+        }
+    } elif (n == 6) {
+        if (i != Player.filter) {
+            settingsFilterTo(i);
+        }
+    } elif (n == 7) {
+        if (i != Player.black) {
+            settingsBlack();
+        }
+    } elif (n == 8) {
+        Set.glow = i;
+    } elif (n == 9) {
+        Set.keys = i;
+    } elif (n == 10) {
+        if (i != Set.hud) {
+            _d = i - Set.hud;
+            settingsToggle(_d);
+        }
+    } elif (n == 11) {
+        Player.metronome = i;
+    } elif (n == 16) {
+        Set.repeat = i;
+    } else {
+        Set.sound = i;
+    }
+    Set.dirty = 1;
+}
+
+// ---- the text field --------------------------------------------------------
+//
+// The one control a pen project cannot fake is a text box: there is no text
+// input, only `Sensing.keyPressed`. So the field is a real one built out of the
+// keys a number can be spelled with -- ten digits, a minus, a point, backspace,
+// enter, escape -- polled while the field is focused and nowhere else. It costs
+// a dozen reporters a frame, and only while somebody is typing.
+
+private void settingsEditOpen(n) { // warp
+    Set.edit = n;
+    // The key that opened the field is held down as it opens; without this the
+    // field sees it as a fresh Enter and commits an empty edit on the same frame.
+    Set.typeHeld = "enter";
+    Set.text = "";
+    settingsEditText(n);
+    Set.caretAt = Sensing.timer();
+    Set.dirty = 1;
+}
+
+// The buffer starts at the number's own value, not at the string it is shown as:
+// PAN reads "C" but its number is 0, and PITCH reads "0.0" for a tenth count.
+private void settingsEditText(n) { // warp
+    if (n == 2) {
+        Term.text = join("", Piano.tilt);
+    } elif (n == 3) {
+        Term.text = join("", Piano.fov);
+    } elif (n == 4) {
+        Term.text = join("", Piano.horizon);
+    } elif (n == 5) {
+        Term.text = join("", Piano.depth);
+    } elif (n == 13) {
+        Term.text = join("", Mix.master);
+    } elif (n == 14) {
+        Term.text = join("", Mix.masterPan);
+    } elif (n == 17) {
+        Term.text = join("", Set.speed);      // the "%" is the row's, not the value's
+    } else {
+        Term.text = join("", Mix.masterPitch / 10);
+    }
+    Set.text = Term.text;
+}
+
+// Write the buffer back, with the row's own limits -- the same numbers the
+// chevrons use, so typing 999 into FOV lands on the FOV cap and not on a
+// stretched picture.
+private void settingsCommit(n) { // warp
+    _pgV = Set.text + 0;
+    // A field that says "abc" is a field the reader meant to cancel: Scratch
+    // reads any non-number as zero, and a zero here would silently set the knob
+    // to its minimum. Only a number, or a text with a zero in it, is taken.
+    if (_pgV == 0 && !Operators.contains(Set.text, "0")) {
+        _pgV = "";
+    }
+    if (!(_pgV == "")) {
+        if (n == 2) {
+            Piano.tilt = _pgV;
+            if (Piano.tilt < 0.5) {
+                Piano.tilt = 0.5;
+            }
+            if (Piano.tilt > 2.5) {
+                Piano.tilt = 2.5;
+            }
+        } elif (n == 3) {
+            Piano.fov = Operators.round(_pgV);
+            if (Piano.fov < 50) {
+                Piano.fov = 50;
+            }
+            if (Piano.fov > 400) {
+                Piano.fov = 400;
+            }
+            _sf = (Screen.h / 2 + Screen.oy - 8) * 180 / Screen.sy;
+            if (_sf > 0) {
+                _sf = Operators.math("sqrt", _sf);
+                if (Piano.fov > _sf) {
+                    Piano.fov = Operators.math("floor", _sf);
+                }
+            }
+        } elif (n == 4) {
+            Piano.horizon = Operators.round(_pgV);
+            if (Piano.horizon < 20) {
+                Piano.horizon = 20;
+            }
+            if (Piano.horizon > 1000) {
+                Piano.horizon = 1000;
+            }
+        } elif (n == 5) {
+            Piano.depth = Operators.round(_pgV);
+            if (Piano.depth < 100) {
+                Piano.depth = 100;
+            }
+            if (Piano.depth > 2000) {
+                Piano.depth = 2000;
+            }
+        } elif (n == 13) {
+            Mix.master = Operators.round(_pgV);
+            if (Mix.master < 0) {
+                Mix.master = 0;
+            }
+            if (Mix.master > 100) {
+                Mix.master = 100;
+            }
+            Mix.epoch += 1;
+        } elif (n == 17) {
+            Set.speed = Operators.round(_pgV);
+            if (Set.speed < 50) {
+                Set.speed = 50;
+            }
+            if (Set.speed > 150) {
+                Set.speed = 150;
+            }
+        } elif (n == 14) {
+            Mix.masterPan = Operators.round(_pgV);
+            if (Mix.masterPan < -100) {
+                Mix.masterPan = -100;
+            }
+            if (Mix.masterPan > 100) {
+                Mix.masterPan = 100;
+            }
+            Mix.epoch += 1;
+        } else {
+            // A decimal here, in semitones: the buffer is a number of semitones
+            // and the knob counts tenths.
+            Mix.masterPitch = Operators.round(_pgV * 10);
+            if (Mix.masterPitch < -1200) {
+                Mix.masterPitch = -1200;
+            }
+            if (Mix.masterPitch > 1200) {
+                Mix.masterPitch = 1200;
+            }
+            Mix.epoch += 1;
+        }
+    }
+    Set.edit = 0;
+    Set.dirty = 1;
+}
+
+// One keystroke into the buffer. `_pgK` is the key as the VM names it.
+private void settingsType(key) { // warp
+    if (key == "backspace" || key == "delete") {
+        _pgN = Operators.length(Set.text) - 1;
+        _pgS = "";
+        _pgI = 0;
+        while (_pgI < _pgN) {
+            _pgI += 1;
+            _pgS = join(_pgS, Operators.letterOf(_pgI, Set.text));
+        }
+        Set.text = _pgS;
+    } elif (key == "enter") {
+        settingsCommit(Set.edit);
+        return;
+    } elif (key == "escape") {
+        Set.edit = 0;
+    } elif (key == "-") {
+        // A minus is a sign, not a digit: only ever at the front, and only one.
+        if (!(Operators.contains(Set.text, "-"))) {
+            Set.text = join("-", Set.text);
+        }
+    } elif (key == ".") {
+        if (!(Operators.contains(Set.text, "."))) {
+            Set.text = join(Set.text, ".");
+        }
+    } else {
+        // A digit: fifteen digits is a number no knob here can hold, so the
+        // buffer stops there rather than growing into the row beside it.
+        if (Operators.length(Set.text) < 8) {
+            Set.text = join(Set.text, key);
+        }
+    }
+    Set.caretAt = Sensing.timer();
+    Set.dirty = 1;
+}
+
+// Which key was pressed, one at a time, edge-detected in `Set.typeHeld` -- the
+// page's own `Set.held` belongs to the page's keys, and a field that shares it
+// would swallow the next arrow press.
+private void settingsTypePoll() { // warp
+    _pgK = "";
+    if (Sensing.keyPressed("backspace")) {
+        _pgK = "backspace";
+    } elif (Sensing.keyPressed("enter")) {
+        _pgK = "enter";
+    } elif (Sensing.keyPressed("escape")) {
+        _pgK = "escape";
+    } elif (Sensing.keyPressed("-")) {
+        _pgK = "-";
+    } elif (Sensing.keyPressed(".")) {
+        _pgK = ".";
+    } elif (Sensing.keyPressed("0")) {
+        _pgK = "0";
+    } elif (Sensing.keyPressed("1")) {
+        _pgK = "1";
+    } elif (Sensing.keyPressed("2")) {
+        _pgK = "2";
+    } elif (Sensing.keyPressed("3")) {
+        _pgK = "3";
+    } elif (Sensing.keyPressed("4")) {
+        _pgK = "4";
+    } elif (Sensing.keyPressed("5")) {
+        _pgK = "5";
+    } elif (Sensing.keyPressed("6")) {
+        _pgK = "6";
+    } elif (Sensing.keyPressed("7")) {
+        _pgK = "7";
+    } elif (Sensing.keyPressed("8")) {
+        _pgK = "8";
+    } elif (Sensing.keyPressed("9")) {
+        _pgK = "9";
+    }
+    if (_pgK == Set.typeHeld) {
+        return;
+    }
+    Set.typeHeld = _pgK;
+    if (_pgK == "") {
+        return;
+    }
+    settingsType(_pgK);
+}
+
+// ---- the dropdown ----------------------------------------------------------
+//
+// A panel that unrolls downward from the row's value: it opens in about an
+// eighth of a second, which is slow enough to read as "this came from that row"
+// and fast enough not to wait for.
+private void settingsDropOpen(n) { // warp
+    settingsOptions(n);
+    Set.drop = n;
+    Set.dropIw = _pgOpt;
+    Set.dropAt = Sensing.timer();
+    Set.dropOp = 1;
+    Set.dirty = 1;
+}
+
+private void settingsDropClose() { // warp
+    Set.dropAt = Sensing.timer();
+    Set.dropOp = -1;
+    Set.dirty = 1;
+}
+
+// How far open the panel is, 0..1, and whether the animation has finished.
+private void settingsDropT() { // warp
+    _pgT = (Sensing.timer() - Set.dropAt) / 0.13;
+    if (_pgT > 1) {
+        _pgT = 1;
+    }
+    if (Set.dropOp == -1) {
+        _pgT = 1 - _pgT;
+        if (_pgT <= 0) {
+            Set.drop = 0;
+            _pgT = 0;
+        }
+    }
+    if (_pgT < 0) {
+        _pgT = 0;
+    }
+    _pgU = 1 - _pgT;
+    _pgT = 1 - _pgU * _pgU * _pgU;      // ease out, the same curve as the glide
+}
+
+// One row: the label at the left of the pane, the value at its right, and a bar
+// behind the selected one. A row outside the viewport is not drawn at all -- the
+// header and footer bands cover the ones that only half fit.
+private void settingsRow(n) { // warp
+    _pgTop = Set.vpTop + (n - 1) * Set.rowH - Set.scroll;
+    // A row is drawn only when the viewport holds the whole of it. Half a row
+    // above the footer is not a clipped row, it is a row whose descenders show
+    // through the bands that are meant to cover them.
+    if (_pgTop >= Set.vpTop && _pgTop + Set.rowH <= Set.vpBot) {
+        _pgInk = "#c6d0da";
+        settingsLabel(n);
+        _pgLab = Term.text;
+        settingsCtl(n);          // the value, its width, and where its parts go
+        _pgOn = 0;
+        if (Set.cursor == n) {
+            _pgOn = 1;
+            pageFill("#1b2531", 136, _pgTop + 2, Pte.right, _pgTop + 28);
+            pageRule("#4da3ff", 136, _pgTop + 2, 136, _pgTop + 28, 3);
+            _pgInk = "#ffffff";
+        } elif (Set.hover == n) {
+            pageFill("#141b25", 136, _pgTop + 2, Pte.right, _pgTop + 28);
+            _pgInk = "#e2e9f0";
+        }
+        pageText(_pgLab, 150, _pgTop + 20, _pgInk, 0.95);
+        if (Set.edit == n) {
+            settingsField();
+        } else {
+            _pgInk = "#8fb3d9";
+            if (_pgOn == 1) {
+                _pgInk = "#ffffff";
+            }
+            pageText(_pgVal, _pgVx, _pgTop + 20, _pgInk, 0.95);
+            // A block has no return value here, so the ink comes back in `_pgOut`.
+            if (_pgKind == 1) {
+                settingsCtlInk(4, _pgInk);
+                pageChevron(_pgDownX, _pgTop + 16, 1, _pgOut);
+            } else {
+                settingsCtlInk(1, _pgInk);
+                pagePencil(_pgPencilX, _pgTop + 15, _pgOut);
+                settingsCtlInk(2, _pgInk);
+                pageChevron(_pgDownX, _pgTop + 16, 1, _pgOut);
+                settingsCtlInk(3, _pgInk);
+                pageChevron(_pgUpX, _pgTop + 16, -1, _pgOut);
+            }
+        }
+        pageRule("#171d26", 150, _pgTop + 29, Pte.right, _pgTop + 29, 1);
+    }
+}
+
+// The ink for a control part: its row's own ink, or a brighter blue when the
+// pointer is on that part -- the hover effect a pen can afford on a twenty-pixel
+// icon, and the one that says "this is a button".
+private void settingsCtlInk(part, ink) { // warp
+    _pgOut = ink;
+    if (Set.hover > 0 && Set.hoverCtl == part) {
+        _pgOut = "#7fc0ff";
+    }
+}
+
+// The field, while a row is being typed into: a box the width of the row's
+// control strip, the buffer left-aligned in it, and a caret that blinks on the
+// wall clock -- at 180 frames a second a caret counted in frames is a strobe.
+private void settingsField() { // warp
+    _pgX = Pte.right - 10;
+    _pgH = 132;
+    pageRule("#4da3ff", _pgX - _pgH, _pgTop + 3, _pgX, _pgTop + 3, 1.4);
+    pageRule("#4da3ff", _pgX - _pgH, _pgTop + 25, _pgX, _pgTop + 25, 1.4);
+    pageRule("#4da3ff", _pgX - _pgH, _pgTop + 3, _pgX - _pgH, _pgTop + 25, 1.4);
+    pageRule("#4da3ff", _pgX, _pgTop + 3, _pgX, _pgTop + 25, 1.4);
+    pageFill("#0a1018", _pgX - _pgH + 2, _pgTop + 5, _pgX - 2, _pgTop + 23);
+    pageText(Set.text, _pgX - _pgH + 8, _pgTop + 19, "#ffffff", 0.95);
+    if (Operators.round((Sensing.timer() - Set.caretAt) * 2) % 2 == 0) {
+        pageWidth(Set.text, 0.95);
+        pageRule("#4da3ff", _pgX - _pgH + 9 + Pte.w, _pgTop + 8,
+                 _pgX - _pgH + 9 + Pte.w, _pgTop + 21, 1.4);
+    }
+}
+
+// The dropdown panel. It unrolls out of the row's own value over about an
+// eighth of a second -- slow enough to read as "this came from that row", fast
+// enough not to wait for -- and the rows it covers are under a panel, not
+// clipped.
+private void settingsDropDraw() { // warp
+    settingsOptions(Set.drop);
+    settingsDropT();
+    _pgX = Pte.right - 8;
+    _pgH = 132;
+    _pgTop = Set.vpTop + (Set.drop - 1) * Set.rowH - Set.scroll + Set.rowH + 1;
+    _pgA = _pgTop - 8 + 8 * _pgT;
+    _pgB = _pgTop + (8 + _pgCnt * 24) * _pgT;
+    if (_pgB - _pgA < 2) {
+        return;
+    }
+    pageFill("#1d2733", _pgX - _pgH, _pgA, _pgX, _pgB);
+    pageRule("#33445a", _pgX - _pgH, _pgA, _pgX, _pgA, 1);
+    _pgI = 0;
+    while (_pgI < _pgCnt) {
+        _pgC = _pgTop + 4 + _pgI * 24;
+        if (_pgC + 20 <= _pgB) {
+            if (_pgI == Set.dropIw) {
+                pageFill("#28384b", _pgX - _pgH + 4, _pgC, _pgX - 6, _pgC + 20);
+            }
+            settingsOptText(Set.drop, _pgI);
+            pageText(Term.text, _pgX - _pgH + 14, _pgC + 14, "#e6edf4", 0.9);
+            if (_pgI == _pgOpt) {
+                pageFill("#4da3ff", _pgX - _pgH + 6, _pgC + 8, _pgX - _pgH + 9, _pgC + 11);
+            }
+        }
+        _pgI += 1;
+    }
+    Set.dirty = 1;
+}
+
+// The option under the pointer, into `_pgI`, or -1.
+private void settingsDropHit() { // warp
+    settingsOptions(Set.drop);
+    _pgTop = Set.vpTop + (Set.drop - 1) * Set.rowH - Set.scroll + Set.rowH + 1;
+    _pgI = -1;
+    if (_pgX >= Pte.right - 140 && _pgX <= Pte.right - 8) {
+        _pgN = Operators.math("floor", (_pgY - _pgTop - 4) / 24);
+        if (_pgN >= 0 && _pgN < _pgCnt && _pgY >= _pgTop + 4) {
+            _pgI = _pgN;
+        }
+    }
 }
 
 private void settingsPage() { // warp
-    termScale(1);
-    termFill(Term.paper);
-    termInk("#3d556b");
-    // Nineteen rows tall, not seventeen: the three parameter rows are drawn at
-    // y = 12..14, and the live lines have to clear them.
-    termFrame(4, 2, 52, 18);
-    termInk("#ffffff");
-    termWriteAt(6, 3, "NOTE PLAYER V5  -  SETTINGS");
-    termInk("#5d7386");
-    termWriteAt(36, 3, "UP/DN MOVE");
-    // `_sn`, not a shared temporary: `settingsLine` rebuilds the strings, and a
-    // counter that is also a string scratch is a loop that never ends -- inside
-    // `// warp` that is the whole project, not a missing frame.
-    _sn = 1;
-    while (_sn <= Set.rows) {
-        settingsLine(_sn);
-        _sn += 1;
+    pageLayout();
+    // The page, then the sidebar and its contents, then the pane over both: a
+    // song title longer than the sidebar is clipped by the pane rather than
+    // running under the rows.
+    // The three fills overdraw the stage's edges by half a band: a pen's stroke
+    // ends in a round cap, and a cap that stops exactly on the edge leaves a
+    // quarter-circle of whatever was underneath in every corner.
+    pageWash(Term.paper);
+    pageFill(Term.paper, -Pte.band, -Pte.band, Pte.wide + Pte.band, Screen.h + Pte.band);
+    pageFill("#12161d", -Pte.band, -Pte.band, Set.side, Screen.h + Pte.band);
+    pageText("Note |Player", 16, 28, "#f2f6fa", 1.05);
+    pageText(Meta.name, 16, 44, "#5f7186", 0.78);
+    tr("View", "视图");
+    settingsItem(1, _tr);
+    tr("Play", "播放");
+    settingsItem(2, _tr);
+    tr("Sound", "声音");
+    settingsItem(3, _tr);
+    tr("Transport", "走带");
+    settingsItem(4, _tr);
+    // The sidebar's own footer hangs off the bottom edge, the way the pane's
+    // does, so the two agree at any stage height.
+    pageRule("#1b2130", 16, Screen.h - 120, Set.side - 16, Screen.h - 120, 1);
+    pageText("Now Playing", 16, Screen.h - 102, "#4f6072", 0.72);
+    settingsTitle();
+    settingsBack();
+
+    // The pane: its background covers the sidebar's overflow, and the header is
+    // painted after the rows so a row scrolled up under it disappears.
+    pageFill(Term.paper, Set.side, -Pte.band, Pte.wide + Pte.band, Screen.h + Pte.band);
+    _pgN = 1;
+    while (_pgN <= Set.rows) {
+        settingsRow(_pgN);
+        _pgN += 1;
     }
-    // The live line: what the player is doing while these knobs are turned.
-    _s1 = join("TICK ", join(Tick.tick, join("/", Song.ticks)));
-    _s1 = join(_s1, join("   NOTES ", Player.notesPlayed));
-    _s1 = join(_s1, join("   VOICES ", Player.voices));
-    termInk("#5d7386");
-    termWriteAt(6, 16, _s1);
-    _s1 = join("BPM ", join(Operators.round(Player.midiSpeed), join("   FPS ", Piano.fps)));
-    _s1 = join(_s1, join("   SKIPPED ", Player.skipped));
-    termWriteAt(6, 17, _s1);
-    termInk("#7f95a8");
-    termWriteAt(6, 18, "L/R CHANGE   SPACE TOGGLE   ENTER CLOSE");
-    termWriteAt(6, 19, "S HIDE PAGE   Q QUIT");
+    pageFill(Term.paper, Set.side, -Pte.band, Pte.wide + Pte.band, Set.vpTop);
+    settingsSecOf(Set.cursor);
+    if (_pgSec == 1) {
+        tr("View", "视图");
+        pageText(_tr, 136, 40, "#f4f7fa", 1.5);
+        tr("The Roll, the Camera and What Fits on Screen", "卷帘、镜头，以及屏幕上放得下的东西");
+        pageText(_tr, 136, 60, "#6c7d90", 0.82);
+    } elif (_pgSec == 2) {
+        tr("Play", "播放");
+        pageText(_tr, 136, 40, "#f4f7fa", 1.5);
+        tr("What Sounds, What Is Drawn, What the Strip Says", "发什么声、画什么、条上写什么");
+        pageText(_tr, 136, 60, "#6c7d90", 0.82);
+    } elif (_pgSec == 3) {
+        tr("Sound", "声音");
+        pageText(_tr, 136, 40, "#f4f7fa", 1.5);
+        tr("Level, Balance and Tuning", "电平、平衡与调音");
+        pageText(_tr, 136, 60, "#6c7d90", 0.82);
+    } else {
+        tr("Transport", "走带");
+        pageText(_tr, 136, 40, "#f4f7fa", 1.5);
+        tr("Whether The Song Ends, And How Fast It Runs", "歌曲怎样结束，以及跑多快");
+        pageText(_tr, 136, 60, "#6c7d90", 0.82);
+    }
+    pageRule("#1b2130", 136, 74, Pte.right, 74, 1);
+
+    // The scroll thumb: as much of the track as the pane shows of the list.
+    _pgH = Set.vpBot - Set.vpTop;
+    _pgTop = Set.rows * Set.rowH;
+    pageFill("#151a22", Pte.right + 4, Set.vpTop, Pte.right + 7, Set.vpBot);
+    if (_pgTop > _pgH) {
+        _pgI = _pgH * _pgH / _pgTop;
+        if (_pgI < 12) {
+            _pgI = 12;
+        }
+        pageFill("#33404f", Pte.right + 4,
+                 Set.vpTop + (Set.vpBot - Set.vpTop - _pgI) * Set.scroll / (_pgTop - _pgH),
+                 Pte.right + 7,
+                 Set.vpTop + (Set.vpBot - Set.vpTop - _pgI) * Set.scroll / (_pgTop - _pgH) + _pgI);
+    }
+
+    // The footer covers the rows the viewport cuts off, and carries the keys.
+    pageFill(Term.paper, Set.side, Set.vpBot, Pte.wide + Pte.band, Screen.h + Pte.band);
+    pageRule("#1b2130", 136, Set.vpBot, Pte.right, Set.vpBot, 1);
+    // The hints wrap at the pane, not at the stage: a Chinese line is twice as
+    // wide per character as the English one it replaces, and the first
+    // translation ran off the right edge and over itself.
+    // A Chinese character is two cells wide at this size, so a hint that fits
+    // the pane in English is twice as wide in Chinese: these two are written to
+    // the pane, not translated word for word.
+    tr("|Up/|Dn  move    |L/|R  change    |Space  toggle    |Enter  edit    |Wheel  scroll",
+       "上下移动  左右调整  空格切换");
+    pageText(_tr, 136, Screen.h - 30, "#4f6072", 0.74);
+    tr("Drag to scroll   click a row, a section or a control   |F filter   |V view   |S close",
+       "滚轮滚动  F 筛选  V 视图  S 关闭");
+    pageText(_tr, 136, Screen.h - 8, "#42505f", 0.74);
+    if (Set.drop > 0) {
+        settingsDropDraw();
+    }
+    settingsClamp();
 }
 
 // ---- the debug page --------------------------------------------------------
@@ -402,7 +2116,7 @@ private void dbgNum(n, w) {
 }
 
 private void dbgPage() { // warp
-    termScale(1);
+    termScale(Screen.ui);
     // No paper and no frame: this block is drawn *over* the scene, and the piano
     // behind it is the point. The render loop clears the layer and paints the
     // picture immediately before calling this, so the text is simply drawn again
@@ -420,35 +2134,35 @@ private void dbgPage() { // warp
     dbgClock(Song.ticks * Tick.seconds);
     termWriteAt(0, 0, join(_s1, join("/", Term.text)));
     termInk("#5d7386");
-    termWriteAt(18, 0, join(" TICK:", join(Tick.tick, join("/", Song.ticks))));
-    termWriteAt(34, 0, join(" BPM:", Operators.round(Player.midiSpeed)));
-    termWriteAt(45, 0, join(" SK:", Player.skipped));
+    termWriteAt(18, 0, join(" Tick:", join(Tick.tick, join("/", Song.ticks))));
+    termWriteAt(34, 0, join(" ^BPM:", Operators.round(Player.midiSpeed)));
+    termWriteAt(45, 0, join(" ^SK:", Player.skipped));
     // How fast it runs and how much it is holding, on the second.
     termInk("#ffffff");
-    termWriteAt(0, 1, join("FPS:", Piano.fps));
-    termWriteAt(14, 1, join("NPS:", Operators.round(Player.nps)));
-    termWriteAt(23, 1, join("P:", Player.voices));
+    termWriteAt(0, 1, join("^FPS:", Piano.fps));
+    termWriteAt(14, 1, join("^NPS:", Operators.round(Player.nps)));
+    termWriteAt(23, 1, join("^P:", Player.voices));
     termInk("#5d7386");
-    termWriteAt(28, 1, join("MAX:", Player.maxVoices));
-    termWriteAt(40, 1, join("NOTES:", Player.notesPlayed));
+    termWriteAt(28, 1, join("Max:", Player.maxVoices));
+    termWriteAt(40, 1, join("Notes:", Player.notesPlayed));
     // The sixteen channels. The header is built with the same padders the rows
     // are, at the same widths, so a label cannot drift off the column under it.
     termInk("#7f95a8");
     termPad("Ch", 2);
     _s1 = Term.text;
-    termRight("Voice", 6);
+    termRight("|Voice", 7);
     _s1 = join(_s1, Term.text);
-    termRight("Pitch", 7);
+    termRight("|Pitch", 8);
     _s1 = join(_s1, Term.text);
-    termRight("Pan", 4);
+    termRight("|Pan", 5);
     _s1 = join(_s1, Term.text);
-    termRight("Exp", 4);
+    termRight("|Exp", 5);
     _s1 = join(_s1, Term.text);
-    termRight("Vol", 4);
+    termRight("|Vol", 5);
     _s1 = join(_s1, Term.text);
-    termRight("Mod", 4);
+    termRight("|Mod", 5);
     _s1 = join(_s1, Term.text);
-    termRight("Prgm", 5);
+    termRight("|Prgm", 6);
     termWriteAt(0, 2, join(_s1, Term.text));
     _i = 1;
     while (_i <= 16) {

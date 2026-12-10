@@ -2,13 +2,16 @@
 // @hevean_3's "midi player MBH ver2.3"
 // (userspace/MIDIPlayer_Example_3DKeyboard.sb3).
 //
-// The projection is the example's, unchanged:
+// The projection is the example's, drawn at the scene's own origin:
 //
-//     screen_x = 150 * (-x / z)
-//     screen_y = 150 * ((150 + y) / z)
+//     screen_x = Screen.ox + Screen.sx * 150 * (-x / z)
+//     screen_y = Screen.oy + Screen.sy * 150 * ((150 + y) / z)
 //
-// so z is the distance from the viewer and -180 is the floor the keyboard sits
-// on. A key is one line: from (x, 0, z) forward and up to (x, len, z + len) --
+// At the 480 x 360 design size `sx` and `sy` are 1 and the origin is the
+// stage's centre, so these are the example's own formulas; a stage up to
+// 640 x 480 scales the scene with it, and a bigger one leaves the picture at
+// 640 x 480 and hangs it from the bottom edge (see `screenFit`). z is the distance from the viewer and -180 is the floor the
+// keyboard sits on. A key is one line: from (x, 0, z) forward and up to (x, len, z + len) --
 // the example's `note(x, y, z, len)` -- which reads as a key lying flat and
 // receding. A pressed key moves 3 units closer (`z + 3`), which is what makes
 // it look like it is being pushed down.
@@ -24,11 +27,35 @@
 import "assets/lists/Font.chars.jsa";
 import "assets/lists/Font.start.jsa";
 import "assets/lists/Font.runs.jsa";
+// The settings page's proportional face, baked from Roboto 11 px by
+// `tools/font_bake.py`. The imports sit here, at the sprite's top level, and not
+// in `pte.tables.jsw`: an import inside the class body is not attached to the
+// sprite, so the lists would arrive empty.
+import "assets/lists/Pte.chars.jsa";
+import "assets/lists/Pte.start.jsa";
+import "assets/lists/Pte.runs.jsa";
+import "assets/lists/Pte.wid.jsa";
+// The Chinese face, baked from FZ MiaoWu at 12 px by `tools/font_bake_cjk.py`:
+// GB2312 level 1, kana and the CJK punctuation the Latin face has no glyphs for.
+// A MIDI title can be Chinese, and the alternative -- a second text engine --
+// would have to be kept in step with this one for every string on every screen.
+// `Cjk.runs` holds packed symbols rather than numbers; see the baker and `pteCjk`.
+import "assets/lists/Cjk.chars.jsv";
+import "assets/lists/Cjk.runs.jsa";
+import "assets/lists/Cjk.val.jsa";
+// ... and the interface's own characters again, at four times the size: 318
+// glyphs is 60 KB, and it is those characters a reader looks at all day.
+import "assets/lists/Ui.chars.jsv";
+import "assets/lists/Ui.runs.jsa";
 
 // Pen draws relative to the sprite, so this sprite must sit exactly at the
 // origin; the compiler otherwise places a new class on a grid.
 piano: x=0, y=0, size=100, direction=90, show=0;
 class piano {
+    // The stage measurement's probe. Two pixels square and opaque, so walking
+    // it into an edge gives a reading one pixel inside that edge.
+    import "assets/frame.svg" as "Frame";
+
     private _k;
     private _x;
     private _y;
@@ -60,11 +87,261 @@ class piano {
                                        // may touch: `clockText` assigns `_hu` too,
                                        // and a line held in there loses its head
     private _q;                        // a tick count taken modulo the bar
-    private _drawn;                    // notes drawn this frame, for the budget
+    private _drawn;                    // rows walked this frame, for the budget
+    private _wn;                       // rows the window holds, for the stride
+    private _wi;                       // ... and a cursor for that walk
+    private _wa;                       // ... and the ticks ahead of one row
+    private _wrun;                     // 1 while the window walk is running
+    private _wst;                      // the power of two it settles on
+    private _walkMax;                  // rows a frame may walk, `drawMax x stride`
+    private _show;                     // 0 when the stride skips this note
     private _due;                      // Sensing.timer() the draw budget expires at
+    private _hp;                       // 1 when the HUD paints this frame
+    private _up;                       // 1 when the next letter starts a sentence
+    private _word;                     // 1 while a word-initial capital is due
+    private _caps;                     // 1 while a "^" word is being drawn
+    private _cells;                    // cells the text just drawn advanced
+    // Screen measurement scratch. `_sw`/`_sh` are also the previous size a
+    // re-measure compares against.
+    private _sw;
+    private _sh;
+    private _sx;
+    private _sy;
+    private _sn;                       // probe steps walked
+    private _sok;                      // 1 while all four edges answered
+    private _sr;
+    private _sl;
+    private _st;
+    private _sb;
+    private _sf;                       // the FOV the stage height allows
+    private _sfx;                      // 2 when the player fences the sprite in x
+    private _sfy;                      // and in y
+    private _top;                      // the scene fill's own upper edge
+    private _strip;                    // 1 when the HUD's strip is kept this frame
+    // The measure grid's own scratch. It is drawn between the keys and the
+    // notes, and between the roll's edges and the HUD, so it may not hold
+    // anything across those calls.
+    private _mgQ;                      // ticks in a bar: beats x sixteen
+    private _mgS;                      // world units a tick
+    private _mgN;                      // the bar being drawn
+    private _mgA;                      // its ticks ahead of the playhead
+    private _mgZ;                      // ... and its depth
+    private _mgY;                      // ... and its screen y
+    private _mgW;                      // its pen width, from the projection
+    private _mgX;                      // the ruler's screen x
+    private _mgYw;                     // the lane's world y (a note's head)
+    private _mgZ0;                     // a flat glyph's baseline depth
+    private _mgYh;                     // ... its bottom on screen
+    private _mgYt;                     // ... and its top
+    static _mgPx = 4;                  // world units in a flat glyph's pixel
+    private _mgFx0;                    // a flat glyph's left and right
+    private _mgFx1;
+    private _mgFy0;                    // ... its bottom, middle and top rows
+    private _mgFy1;
+    private _mgFy2;
+    private _mgFz0;                    // ... and the depths those rows sit at
+    private _mgFz1;
+    private _mgFz2;
+    private _mgT;                      // where a bar number's ones digit starts
+    private _mgY0;                     // ... its bottom
+    private _mgY1;                     // ... and its top
+    private _mgP;                      // where the last number was drawn
+    private _mgPt;                     // ... and the last tick
+    private _mgSz;                     // a digit's pixel size
+    private _mgM;                      // the seven-segment mask of a digit
+    private _mgI;                      // which segment, 0..6
+    private _dwFrame;                  // 1 when this frame is the DAW's
+    private _dwDown;                   // the pointer's edge, in the dialog
+    private _dwI;                      // a chip index
+    private _dwT;                      // that chip's left edge
+    private _dwX;                      // the pointer, in design pixels
+    private _dwY;
+    private _dwHover;                  // the dialog button under it
+    private _dwW;                      // the dialog's panel
+    private _dwH;
+    private _dwX0;
+    private _dwY0;
+    private _dwBtnX1;                  // its buttons
+    private _dwBtnY;
+    private _dwBtnW;
+    private _dwBtnH;
+    private _dwYesX;
+    private _dwNoX;
+    private _dwSide;                   // the DAW's track column
+    private _dwBar;                    // its transport bar
+    private _dwMapH;                   // and the song map's height
+    private _dwLit;                    // a chip's label ink
+    private _dwHue;                    // a track's colour, while its row is drawn
+    private _dwM;                      // a hue index, for `dawHue`
+    private _dwC;                      // a note's channel
+    private _dwK;                      // ... and its key
+    private _dwK0;                     // the key range a clip is drawn across
+    private _dwK1;
+    private _dwRow;                    // the track row being built or drawn
+    private _dwMX;                     // a mark's x in the clip
+    private _dwMY;                     // ... and its y
+    private _dwMaxY;                   // the last row that still fits the stage
+    private _dwSeen;                   // notes of a channel passed so far
+    private _dwKept;                   // ... and marks kept of them
+    private _dwStride;                 // how many notes share one mark
+    private _dwHi;                     // a binary search's two ends
+    private _dwLo;
+    private _dwMid;
+    private _dwN;                      // a count, while a column is checked
+    private _dwSpan;                   // the pane, in ticks
+    private _dwV0;                     // its first tick
+    private _dwV1;                     // ... and its last
+    private _dwB;                      // a bar number, walking the ruler
+    private _dwStep;                   // how many bars between ruler lines
+    private _dwBars;                   // bars in view
+    private _dwFr;                     // a slider's position, 0..1
+    private _dwKn;                     // ... and its knob's x
+    private _dwGuard;                  // a loop's own limit, so no walk can run away
+    private _dwT0;                     // a tick, for a mark or a bar
+    private _dwV;                      // a zoom step, from a slider's fraction
+    private _dwH2;                     // half a clip's height, for its round ends
+    private _dwB0;                     // the band's left, inset for the cap
+    private _dwB1;                     // ... and its right
+    private _dwMX2;                    // a note's end, in the pane
+    private _dwPrevC;                  // the channel the pen is already set to
+    private _dwH;                      // a band's or a bar's thickness
+    private _dwE;                      // an eased 0..1 progress
+    private _dwDy;                     // the pose's vertical offset
+    private _dwA;                      // the pose's ink transparency
+    private _dwBtnA;                   // ... and the buttons' own, more faded
+    private _dwDimA;                   // the backdrop's transparency
+    private _dwK;                      // a scale, for the icon's pop
+    private _dwDt;                     // seconds since the last animation step
+    private _dwAn;                     // the progress being eased
+    private _dwEx;                     // its distance from 1
+    private _dwEx2;                    // ... squared, for the ease
+    private _dwProg;                   // the entrance's progress, 0..1
+    private _dwBtnDy;                  // the buttons' own rise
+    private _dwFill;                   // a button's fill
+    private _dwW2;                     // ... and the ink its outline is drawn in
+    private _dwPX;                     // the pointer, for a hit test inside a
+    private _dwPY;                     // ... drawing block -- not `_dwX`/`_dwY`
+    private _dwQ;                      // a bar count, for POS
+    private _dwT2;                     // a position, `bar beat div tick`
+    private _dwNow2;                   // the wall clock, for the meters and the slide
+    private _dwStep2;                  // seconds since the last signature
+    private _dwEvS;                    // the event panel's scale
+    private _dwRedraw;                 // 1 when this frame has a DAW picture to draw
+    private _dwSig;                    // ... and what that picture is a function of
+    private _dwS4;                     // the line `dawSig` builds
+    private _dwCY;                     // the control line of a track's header
+    private _dwCap;                    // the widest the tracks column may be
+    private _dwWay;                    // the widest the event list may be
+    private _dwLaneFull;               // the arrangement's width with no list open
+    private _dwLaneNow;                // ... and the width it has now
+    private _dwT0Fill;                 // a region's floor: the track's colour, very dark
+    private _dwRow2;                   // 1 when a row is tall enough for a region block
+    private _dwL;                      // the LCD's left edge
+    private _dwT1;                     // a toolbar item's x
+    private _dwT2x;                    // ... and its width
+    private _dwK1;                     // a loop's counter, kept out of `_dwK`
+    private _dwKd;                     // 1 pan, 2 pitch: the knob the tag is for
+    private _dwS2;                     // a field of the time code
+    private _dwSec;                    // the score's position, in seconds
+    private _dwPad;                    // digits the bar field is padded to
+    private _dwZerosW;                 // the width of that padding
+    private _dwLim;                    // the right edge the LCD may reach
+    private _ptBits;                   // 5 or 6: the width of a packed field
+    private _ptV;                      // five symbols as one number
+    private _ptK1;                     // ... and their counter
+    private _ptA2;                     // the first run of a packed pair
+    private _ptB2;                     // ... and the second
+    private _mgD;                      // a bar number
+    private _mgV;                      // ... and the copy a digit run is read off
+    private _mgB;                      // the place of its leading digit, 1 · 10 · 100
+    private _mgG;                      // how many digits it has
+    private _mgE;                      // which of them is being drawn
+    private _mgK;                      // the count of bars drawn, for the cap
+    private _mgEnd;                    // the tick the whole line stands for
+    private _mgFill;                   // how much of it the clock has filled, 0..1
+    private _srX;                      // a side rail's world x
+    private _srW;                      // ... and its pen width
+    private _srK;                      // -1 then +1: the two sides
+    // The flat view's geometry, once a frame: the landing line, the top of the
+    // field, and the pixels a world unit of x is worth at that depth.
+    private _fb;
+    private _cr;                       // the credit's baseline, in design pixels
+    private _ft;
+    private _fh;
+    private _fs;
+    private _fx;                       // `flatXY`'s own answer, in screen x
+    private _fy;                       // ... and screen y
+    private _fz;                       // the ticks it clamped to the window
+    private _ya;                       // a note body's head, in ticks ahead
+    private _yb;                       // ... and its tail
 
     private void goTo(x, y, z) { // warp
-        Motion.setXY(Piano.fov * (x * -1 / z), Piano.fov * ((Piano.fov + y) / z));
+        // The design is drawn at 480 x 360, scaled by `Screen.sx` / `Screen.sy`
+        // and moved to the scene's origin -- the stage's centre up to
+        // 640 x 480, and lower than that on a taller stage, so the keyboard
+        // stays on the floor of the window. Both scales are 1 at the design
+        // size, so the example's projection is unchanged there.
+        Motion.setXY(Screen.ox + Screen.sx * Piano.fov * (x * -1 / z), Screen.oy + Piano.tiltT + Piano.tiltS * ((Piano.fov + y) / z));
+    }
+
+    // ---- the flat view ---------------------------------------------------
+    //
+    // The keyboard stays what it is -- perspective, tilt, the instrument the
+    // player is looking at -- and the roll above it is flat: a note falls
+    // straight down from the top border of the stage and lands on its key's back
+    // edge. Depth is the one thing a flat view has none of, so it is ignored
+    // here: the window is the horizon's ticks from the landing line to the
+    // border, and a note's length on screen is its own length over that window.
+    //
+    // The three numbers below are what `goTo` would have worked out, measured
+    // once a frame instead of once a point: the landing line (world y = 0 at
+    // z = -180 is one screen height for every x), the top of the field (the
+    // border the picture is clipped to -- the HUD's strip when it is kept), and
+    // the screen width of one world unit of x at that depth.
+    private void flatFit() { // warp
+        _fb = Screen.oy + Piano.tiltT + Piano.tiltS * (Piano.fov / -180);
+        _ft = _top;
+        _fh = _ft - _fb;
+        if (_fh < 1) {
+            _fh = 1;                                   // a squashed stage still draws
+        }
+        _fs = Screen.sx * Piano.fov / 180;
+    }
+
+    // World x and ticks ahead of the playhead -> the flat picture's point: 0
+    // ahead is the landing line, `Piano.horizon` ahead is the top border.
+    private void flatXY(x, ahead) { // warp
+        // Clamped to the window rather than clipped by the caller: a body that
+        // runs past the top border stops there instead of drawing off the stage.
+        _fz = ahead;
+        if (_fz > Piano.horizon) {
+            _fz = Piano.horizon;
+        }
+        _fx = Screen.ox + _fs * x;
+        _fy = _fb + _fz / Piano.horizon * _fh;
+    }
+
+    // A note body in the flat view: `ya` and `yb` are ticks ahead, its head and
+    // its tail, and it is one straight vertical stroke between them.
+    private void flatNote(x, ya, yb) { // warp
+        flatXY(x, ya);
+        Motion.setXY(_fx, _fy);
+        Pen.penDown();
+        flatXY(x, yb);
+        Motion.setXY(_fx, _fy);
+        Pen.penUp();
+    }
+
+    // One note body, in whichever view is on. `ya` and `yb` are ticks ahead of
+    // the playhead -- the head and the tail -- which is the only thing the two
+    // views disagree about: 3D turns them into world units at that depth, 2D
+    // draws them down the screen. `_speed` is the frame's own divide.
+    private void drawBody(x, ya, yb) { // warp
+        if (Set.view == 1) {
+            flatNote(x, ya, yb);
+        } else {
+            note(x, ya * _speed * -1, ya * _speed * -1 - 180, (yb - ya) * _speed * -1);
+        }
     }
 
     // One line of the projection: the key and the note body are both this.
@@ -75,7 +352,178 @@ class piano {
         Pen.penUp();
     }
 
+    // How big is the stage? There is no vanilla block for it, so walk the 2 x 2
+    // `Frame` costume into each of the four edges and read back where the
+    // renderer stopped it -- the same measurement `userspace/i386/display.jsw`
+    // uses. `touching edge` is the renderer's own answer, so it measures
+    // whatever stage the player has *now*: a `_twconfig_` size, a pane fitted
+    // to the window, an editor dragged into a new shape.
+    //
+    // The fallback is the design size, not `setXY(2000, 2000)`: this project
+    // runs with fencing off (`_twconfig_`), so an impossible position is kept
+    // rather than clamped and would report a four-thousand-pixel stage.
+    private void screenMeasure() { // warp
+        Pen.penUp();
+        Looks.switchCostume("Frame");
+        // The piano sprite is hidden -- it only owns the pen layer -- and
+        // `touching edge` answers false for a hidden sprite, so the walk below
+        // would never stop and every stage would measure as the 480 x 360
+        // fallback. Visible for the walk, hidden again after it; the costume is
+        // a 2 x 2 square, so what shows for that instant is one pixel.
+        Looks.show();
+        Looks.size = 100;
+        _sok = 1;
+        _sr = 0;
+        _sl = 0;
+        _st = 0;
+        _sb = 0;
+        Motion.setXY(0, 0);
+        _sn = 0;
+        while (!Sensing.touching("_edge_") && _sn < 4000) {
+            Motion.x += 1;
+            _sn += 1;
+        }
+        if (Sensing.touching("_edge_")) {
+            _sr = Motion.x;
+        } else {
+            _sok = 0;
+        }
+        Motion.setXY(0, 0);
+        _sn = 0;
+        while (!Sensing.touching("_edge_") && _sn < 4000) {
+            Motion.x += -1;
+            _sn += 1;
+        }
+        if (Sensing.touching("_edge_")) {
+            _sl = Motion.x;
+        } else {
+            _sok = 0;
+        }
+        Motion.setXY(0, 0);
+        _sn = 0;
+        while (!Sensing.touching("_edge_") && _sn < 4000) {
+            Motion.y += 1;
+            _sn += 1;
+        }
+        if (Sensing.touching("_edge_")) {
+            _st = Motion.y;
+        } else {
+            _sok = 0;
+        }
+        Motion.setXY(0, 0);
+        _sn = 0;
+        while (!Sensing.touching("_edge_") && _sn < 4000) {
+            Motion.y += -1;
+            _sn += 1;
+        }
+        if (Sensing.touching("_edge_")) {
+            _sb = Motion.y;
+        } else {
+            _sok = 0;
+        }
+        // Whether the player fences the sprite decides what the two readings
+        // mean, and the two players disagree: with fencing on, the probe stops
+        // one pixel inside each edge (the walk is the stage minus two); with it
+        // off -- which this project's `_twconfig_` asks for -- the probe reaches
+        // the edge itself and the walk is already the stage. Asking for a
+        // position past the edge settles it: a fenced player clamps the sprite
+        // and an unfenced one lets it go.
+        Motion.setXY(_sr + 8, 0);
+        _sfx = 0;
+        if (Motion.x < _sr + 8) {
+            _sfx = 2;
+        }
+        Motion.setXY(0, _st + 8);
+        _sfy = 0;
+        if (Motion.y < _st + 8) {
+            _sfy = 2;
+        }
+        Motion.setXY(0, 0);
+        Looks.switchCostume("Frame");
+        Looks.hide();
+        if (_sok == 1) {
+            // The probe is a 2 x 2 box, so the correction is two pixels on each
+            // axis, and only on a fenced player. Without it a fenced 480 x 360
+            // stage measures 478 x 358, and every scale comes out 0.4% small --
+            // the pen font then advances by a fraction of a pixel and the text
+            // smears into its neighbours.
+            _sw = _sr - _sl + _sfx;
+            _sh = _st - _sb + _sfy;
+        } else {
+            _sw = 480;
+            _sh = 360;
+        }
+        // A stage smaller than a costume or larger than a 4096-pixel panel is
+        // not a stage: keep the last one rather than divide by zero.
+        if (_sw < 200 || _sh < 200 || _sw > 4096 || _sh > 4096) {
+            _sw = Screen.w;
+            _sh = Screen.h;
+        }
+        Screen.measured = _sok;
+        Screen.w = _sw;
+        Screen.h = _sh;
+        screenFit();
+    }
+
+    // The measured stage -> the three scales every drawing uses. The 3D scene
+    // stretches to fill it (sx, sy); the pen font stays square at the smaller
+    // of the two. The FOV is capped by the height: a key's front edge projects
+    // to `fov^2 / 180` below the centre, and no knob may push it off stage --
+    // the old fixed 150 at 480 x 360 is well inside it, and the old 400 maximum
+    // was not.
+    private void screenFit() { // warp
+        // 640 x 480 is the largest the picture is ever drawn at. A window
+        // bigger than that shows *more stage*, not a bigger piano: the scene
+        // keeps its size and hangs from the bottom edge, so the keyboard stays
+        // on the floor of the window instead of floating in the middle of a
+        // tall one. Below 640 x 480 it shrinks with the stage, down to the
+        // 480 x 360 design the projection was written for.
+        Screen.sx = Screen.w / 480;
+        if (Screen.sx > 4.0 / 3) {
+            Screen.sx = 4.0 / 3;
+        }
+        Screen.sy = Screen.h / 360;
+        if (Screen.sy > 4.0 / 3) {
+            Screen.sy = 4.0 / 3;
+        }
+        Screen.ox = 0;
+        Screen.oy = (Screen.h - Screen.sy * 360) / -2;
+        // The text never scales: a bigger window gets more cells, not bigger
+        // letters. One pixel font at one size is also what keeps the glyph
+        // runs crisp -- a fractional advance smears a digit into its
+        // neighbour.
+        Screen.ui = 1;
+        _sf = (Screen.h / 2 + Screen.oy - 8) * 180 / Screen.sy;
+        if (_sf > 0) {
+            _sf = Operators.math("sqrt", _sf);
+            if (Piano.fov > _sf) {
+                Piano.fov = Operators.math("floor", _sf);
+            }
+        }
+        termScale(Screen.ui);
+        hudStrip();
+        Piano.fits += 1;
+    }
+
+    // The strip the HUD keeps for itself: every line this player can show, plus
+    // a glyph's descender. It has to be recomputed whenever `Set.hud` changes
+    // and not only when the stage is measured: a SHORT strip under a FULL block
+    // leaves its lower lines outside the area `clearStage` preserves, so the
+    // repaint wiped them every frame and the block flashed.
+    private void hudStrip() { // warp
+        // SHORT is clock, stats and the note count; FULL adds the bar position,
+        // the file and the lyric line.
+        Piano.hudH = (3 * Term.pitch + 8) * Term.size;
+        if (Set.hud == 2) {
+            Piano.hudH = (6 * Term.pitch + 8) * Term.size;
+        }
+        Piano.hudDirty = 1;
+    }
+
     private void drawKeys(black) { // warp
+        if (black == 0) {
+            Piano.keysPaints += 1;    // one pass draws the pair, so count the first
+        }
         // The example's widths for the 3D view: 7 for the white pass, 4 for the
         // black one. Without them the keys inherit the size the text left
         // behind and come out as hairlines.
@@ -87,11 +535,11 @@ class piano {
         // (measured: 257 pen strokes a frame for 88 keys). A lit key is the only
         // one that needs its own colour, and it puts the pass colour back.
         if (black == 0) {
-            Pen.setPenSize(7);
+            Pen.setPenSize(7 * Screen.sx);
             Pen.setPenColor("#ffffff");
             _len = 20;
         } else {
-            Pen.setPenSize(4);
+            Pen.setPenSize(4 * Screen.sx);
             Pen.setPenColor("#000000");
             _len = 12;
         }
@@ -153,8 +601,32 @@ class piano {
     // does not. (scratch PFA's `vis` does the same thing with a 0.125 s check.)
     private void drawNotes() { // warp
         _drawn = 0;
+        // BLACK MIDI mode draws a *stride* of the window, not all of it. Pi.mid
+        // is three million notes over three minutes: ten thousand of them are
+        // between the horizon and the keys at any moment, and the pen layer is
+        // one canvas that is redrawn whole every frame -- drawing all of them
+        // is half a million strokes a second and a slideshow.
+        //
+        // The stride is measured off the *window*, not off the last frame, and
+        // only every `Piano.countSec`: `1 in N` is `_i % N`, so a stride that
+        // changes by one renumbers every note on the screen at once, and a
+        // stride read from what the frame managed to draw therefore flipped
+        // between 1 and 15 at the frame rate -- the notes flashing on and off
+        // that a black MIDI used to do. `noteWindow` counts the window with a
+        // walk of its own and rounds the answer to a power of two, so the
+        // selection only ever doubles or halves, and only when the crowd does.
+        if (Player.black == 1) {
+            noteWindow();
+        }
+        Piano.seen = 0;
+        // And the walk itself is bounded by a *count* rather than by the clock,
+        // for the same reason: a time-bounded walk stops in a different place
+        // every frame, so the far end of the window flickers on and off even at
+        // a fixed stride. `drawMax x stride` rows is exactly the window a stride
+        // of this size needs, so the two numbers stay in step.
+        _walkMax = Piano.drawMax * Piano.stride;
         _due = Sensing.timer() + Piano.drawBudget;
-        Pen.setPenSize(2);
+        Pen.setPenSize(2 * Screen.sx);
         // Depth and horizon are the player's to tune; units per tick is all the
         // geometry below needs, and it is one divide a frame.
         _speed = Piano.depth / Piano.horizon;
@@ -164,7 +636,7 @@ class piano {
             if (_i > Song.notes) {
                 _run = 0;
             } else {
-                _ahead = Note.tick.get(_i) - Tick.tick;
+                _ahead = Note.tick.get(_i) - Tick.pos;
                 if (_ahead > Piano.horizon) {
                     _run = 0;
                 } else {
@@ -177,6 +649,17 @@ class piano {
                             Note.cursor += 1;
                         }
                     } else {
+                        // A strided note is counted and skipped. Only the ones
+                        // still falling: a sounding note is the glow on the key
+                        // and there are never more than the voice budget of
+                        // them, so they are always drawn.
+                        _show = 1;
+                        if (_ahead > 0 && Piano.stride > 1) {
+                            if (_i % Piano.stride > 0) {
+                                _show = 0;
+                            }
+                        }
+                        if (_show == 1) {
                         _x = Note.key.get(_i) * 3.75 - 238.25;
                         // How much of the note is left, 0..1, for the glow. It
                         // has to be taken before the clip, which only exists to
@@ -195,7 +678,9 @@ class piano {
                             if (_ahead + _len > Piano.horizon) {
                                 _len = Piano.horizon - _ahead;
                             }
-                            note(_x, _ahead * _speed * -1, _ahead * _speed * -1 - 180, _len * _speed * -1);
+                            _ya = _ahead;
+                            _yb = _ahead + _len;
+                            drawBody(_x, _ya, _yb);
                         } else {
                             // Sounding: the head sits on the key and the body
                             // is what is left, so it sinks into the key as the
@@ -212,74 +697,701 @@ class piano {
                                     Pen.setPenColorParamTo("brightness", 80 + _glow * 30);
                                     Pen.setPenColorParamTo("saturation", 100 + _glow * -100);
                                 }
-                                note(_x, 0, -180, _len * _speed * -1);
+                                _ya = 0;
+                                _yb = _len;
+                                drawBody(_x, _ya, _yb);
                             }
+                        }
                         }
                     }
                     _i += 1;
                     _drawn += 1;
-                    if (_drawn % 64 == 0 && Sensing.timer() > _due) {
-                        _run = 0;
+                    Piano.seen += 1;
+                    if (_drawn >= _walkMax) {
+                        _run = 2;
+                    } elif (_drawn % 64 == 0 && Sensing.timer() > _due) {
+                        // The emergency stop, for a machine slow enough that the
+                        // rows alone cost more than the frame: it leaves
+                        // `Piano.walked` down, so the stride it did not finish
+                        // counting is not read.
+                        _run = 2;
                     }
                 }
             }
         }
     }
 
-    // The pen layer has no partial update, but `erase all` also throws away the
-    // HUD, which costs thirteen pen strokes a character to put back. Painting
-    // the backdrop's own colour over the animation area instead -- five 60px
-    // bands, y -180 to +120, everything the keys and the notes reach -- leaves
-    // the HUD strip (y 120..180) standing between frames.
-    private void clearStage() { // warp
-        Pen.setPenColor("#101418");
-        Pen.setPenSize(60);
-        _i = -150;
-        repeat (6) {                    // the whole stage, top band included
-            Motion.setXY(-240, _i);
-            Pen.penDown();
-            Motion.x = 240;
-            Pen.penUp();
-            _i += 60;
+    // How many notes the window holds, and the stride that turns them into
+    // `Piano.drawMax` of them. Counted separately from the drawing because the
+    // drawing is bounded by the stride it is given -- a walk that stops after
+    // `drawMax x stride` rows can never discover that the window is bigger than
+    // that, and the picture would never thin itself.
+    private void noteWindow() { // warp
+        if (Sensing.timer() - Piano.countAt < Piano.countSec) {
+            return;
+        }
+        Piano.countAt = Sensing.timer();
+        _wn = 0;
+        _wi = Note.cursor;
+        _wrun = 1;
+        while (_wrun == 1) {
+            if (_wi > Song.notes) {
+                _wrun = 0;
+            } else {
+                _wa = Note.tick.get(_wi) - Tick.pos;
+                if (_wa > Piano.horizon) {
+                    _wrun = 0;
+                } else {
+                    // The rows behind the playhead retire here as well as in the
+                    // draw: this walk visits them anyway, and a cursor left on a
+                    // finished note costs the draw a comparison a frame.
+                    if (_wa + Note.len.get(_wi) < 0) {
+                        if (_wi == Note.cursor) {
+                            Note.cursor += 1;
+                        }
+                    } else {
+                        _wn += 1;
+                    }
+                    _wi += 1;
+                    if (_wn >= Piano.countMax) {
+                        _wrun = 0;
+                    }
+                }
+            }
+        }
+        Piano.window = _wn;
+        _wst = 1;
+        if (_wn > Piano.drawMax) {
+            while (_wst < _wn / Piano.drawMax) {
+                _wst = _wst * 2;
+            }
+        }
+        if (_wst != Piano.stride) {
+            // Counted so a test can tell "thinned once and stayed there" from
+            // "renumbered every frame", which is the difference between a
+            // picture and a strobe light.
+            Piano.strideHits += 1;
+            Piano.stride = _wst;
         }
     }
 
-    // The hit line at the front edge of the keyboard.
-    private void hitLine() { // warp
-        Pen.setPenSize(2);
-        Pen.setPenColor("#ff0000");
-        Motion.setXY(-200, -122);
+    // ---- the measure grid ------------------------------------------------
+    //
+    // A bar is `Player.beatsPerBar` beats of sixteen ticks, and the player's
+    // clock already counts that way -- the HUD's "^POS 1 1 1 1" is the same 64
+    // ticks -- so a bar line is a multiple of `Player.beatsPerBar * 16` on the
+    // tick axis and nothing has to be parsed out of the file.
+    //
+    // The line lives in the *notes'* plane, not on the floor. A falling note is
+    // `note(x, -ahead, -ahead - 180, ...)`: its head is at y = -ahead, not at
+    // y = 0, so a bar drawn on the floor would sit below the notes that start
+    // on it and the grid would not line up with anything. Both ends of a bar
+    // go through `goTo` at that same depth, so it recedes with the picture
+    // instead of being a screen-space approximation, and its pen width is the
+    // width a 1.5-unit stroke *has* at that depth -- which is why the far ones
+    // thin out and the near ones are the boldest. That is also the cull: a bar
+    // behind the playhead has no depth in front of the keys and one past the
+    // horizon is outside the scene the player asked for, and neither is drawn.
+    //
+    // The tint is deliberately under the notes: it is a grid, not an event.
+    private void measureLines() { // warp
+        Pen.setPenColor("#2b3f52");
+        _mgQ = Player.beatsPerBar * 16;
+        _mgS = Piano.depth / Piano.horizon;            // world units a tick
+        _mgN = Operators.math("ceiling", Tick.pos / _mgQ);
+        _mgK = 0;
+        while (_mgK < 64) {                            // a cap, not a count
+            _mgA = _mgN * _mgQ - Tick.pos;
+            if (_mgA > Piano.horizon || _mgN * _mgQ > Song.endTick) {
+                _mgK = 64;                             // past the horizon, or the song
+            } else {
+                _mgYw = _mgA * _mgS * -1;              // the lane's own y
+                _mgZ = _mgYw - 180;
+                _mgW = Screen.sx * Piano.fov * 1.5 / -_mgZ;
+                if (_mgW < 1) {
+                    _mgW = 1;
+                }
+                Pen.setPenSize(_mgW);
+                // Key 0's left edge to key 127's right edge: a key is 7 wide
+                // and its centre is `k * 3.75 - 238.25`, so the pair is -240
+                // and 240.
+                goTo(-240, _mgYw, _mgZ);
+                Pen.penDown();
+                goTo(240, _mgYw, _mgZ);
+                Pen.penUp();
+                _mgN += 1;
+                _mgK += 1;
+            }
+        }
+    }
+
+    // The two edges of the roll: x = ±240 is key 0's left edge to key 127's right
+    // edge (a key is 7 wide about `k * 3.75 - 238.25`), and a note's x never
+    // leaves that pair -- so the notes fall between these two lines at every
+    // depth. They are drawn through the projection like the bar lines, which is
+    // what makes them converge instead of boxing the picture in on the glass.
+    //
+    // One pen width for the whole line, taken at the keyboard end: a stroke does
+    // not taper, and the near end is the width the eye reads the line at.
+    private void sideRails() { // warp
+        _srW = Screen.sx * Piano.fov * 1.5 / 180;
+        if (_srW < 1) {
+            _srW = 1;
+        }
+        Pen.setPenSize(_srW);
+        Pen.setPenColor("#3f6178");
+        _srK = -1;
+        while (_srK <= 1) {
+            _srX = _srK * 240;
+            goTo(_srX, 0, -180);
+            Pen.penDown();
+            goTo(_srX, Piano.depth * -1, -180 - Piano.depth);
+            Pen.penUp();
+            _srK += 2;
+        }
+    }
+
+    // ---- the flat view's grid -------------------------------------------
+    //
+    // The same bars, the same ticks, drawn across a flat field instead of on the
+    // receding plane: one straight line at the height `flatXY` gives that bar,
+    // from the roll's left edge to its right one. Everything that decides *which*
+    // bars are drawn is shared with the 3D grid -- the horizon, the bar length
+    // and where the song ends -- so the two views cannot drift apart.
+    private void measureLines2() { // warp
+        Pen.setPenColor("#2b3f52");
+        Pen.setPenSize(2 * Screen.sx);
+        _mgQ = Player.beatsPerBar * 16;
+        _mgN = Operators.math("ceiling", Tick.pos / _mgQ);
+        flatXY(-240, 0);
+        _fx0 = _fx;
+        flatXY(240, 0);
+        _fx1 = _fx;
+        _mgK = 0;
+        while (_mgK < 64) {
+            _mgA = _mgN * _mgQ - Tick.pos;
+            if (_mgA > Piano.horizon || _mgN * _mgQ > Song.endTick) {
+                _mgK = 64;                                 // past the horizon, or the song
+            } else {
+                flatXY(-240, _mgA);
+                seg(_fx0, _fy, _fx1, _fy);
+                _mgN += 1;
+                _mgK += 1;
+            }
+        }
+    }
+
+    // The same numbers, in screen space at the field's left edge: a flat plane
+    // has no "painted on the surface the notes fly over", so the only honest
+    // place for a label is beside its line, where the ruler's own glyphs go.
+    private void measureLabels2() { // warp
+        Pen.setPenColor("#2b3f52");
+        _mgQ = Player.beatsPerBar * 16;
+        _mgN = Operators.math("ceiling", Tick.pos / _mgQ);
+        _mgSz = 1 * Screen.sx;
+        if (_mgSz < 1) {
+            _mgSz = 1;
+        }
+        Pen.setPenSize(_mgSz);
+        flatXY(-240, 0);
+        _mgX = _fx + 2 * _mgSz;
+        _mgP = _fb - 1000;                                 // nothing drawn yet
+        _mgK = 0;
+        while (_mgK < 64) {
+            _mgA = _mgN * _mgQ - Tick.pos;
+            if (_mgA > Piano.horizon || _mgN * _mgQ > Song.endTick) {
+                _mgK = 64;
+            } else {
+                flatXY(0, _mgA);
+                if (_fy - _mgP >= 8 * _mgSz) {
+                    _mgP = _fy;
+                    _mgD = _mgN + 1;
+                    miniNumber(_mgD, _mgX, _fy - 2 * _mgSz, _mgSz);
+                }
+                _mgN += 1;
+                _mgK += 1;
+            }
+        }
+    }
+
+    // The roll's two edges, straight up in a flat view: the same keys' ends, the
+    // same window, no convergence.
+    private void sideRails2() { // warp
+        _srW = 1 * Screen.sx;
+        if (_srW < 1) {
+            _srW = 1;
+        }
+        Pen.setPenSize(_srW);
+        Pen.setPenColor("#3f6178");
+        flatXY(-240, 0);
+        _fx0 = _fx;
+        flatXY(240, 0);
+        _fx1 = _fx;
+        seg(_fx0, _fb, _fx0, _ft);
+        seg(_fx1, _fb, _fx1, _ft);
+    }
+
+    // The bar's number, painted *on* the plane and right aligned over its
+    // line, the way a number is stencilled on a floor: a font pixel is
+    // `_mgPx` world units and a pixel row runs up and away along the plane,
+    // so the digit leans into the vanishing point with the notes instead of
+    // being a label stuck beside the line.
+    //
+    // Its own pass, after `drawNotes`, because the notes are solid: a number
+    // written on the surface they fly over would be buried by the first chord
+    // that crossed it. Below two screen pixels a pixel the strokes merge, so
+    // the number is dropped there -- the ruler counts the bars that are too
+    // far away to carry one.
+    private void measureLabels() { // warp
+        Pen.setPenColor("#2b3f52");
+        _mgQ = Player.beatsPerBar * 16;
+        _mgS = Piano.depth / Piano.horizon;
+        _mgN = Operators.math("ceiling", Tick.pos / _mgQ);
+        _mgK = 0;
+        while (_mgK < 64) {
+            _mgA = _mgN * _mgQ - Tick.pos;
+            if (_mgA > Piano.horizon || _mgN * _mgQ > Song.endTick) {
+                _mgK = 64;                             // no number past the end either
+            } else {
+                _mgYw = _mgA * _mgS * -1;
+                _mgZ = _mgYw - 180;
+                // Does it fit? A number is 6 x 5 pixels of glyph and a pixel
+                // row is 0.8 of a pixel deep, so its height on screen is the
+                // projection of its two rows -- eight pixels of ink is the
+                // point where the strokes stop merging. Below that the bar
+                // goes unnumbered and the ruler counts it.
+                _mgZ0 = _mgZ - 2 * _mgPx;
+                _mgYh = Piano.tiltS * ((Piano.fov + _mgYw) / _mgZ0);
+                _mgYt = Piano.tiltS * ((Piano.fov + _mgYw - 3.2 * _mgPx) / (_mgZ0 - 3.2 * _mgPx));
+                if (_mgYt - _mgYh >= 8) {
+                    Pen.setPenSize(0.5 * Screen.sx * Piano.fov * _mgPx / -_mgZ);
+                    _mgD = _mgN + 1;
+                    // Right aligned against the line's right end, so the
+                    // numbers stack in one column up the rail instead of
+                    // marching across the picture with the notes -- which is
+                    // why the run's own length is asked for before it is drawn.
+                    // A numeral is 4p of pitch with 2p of air, so `4 * digits`
+                    // keeps the two pixels the one- and two-digit cases had.
+                    miniPlaces(_mgD);
+                    _mgT = 240 - 4 * _mgG * _mgPx;
+                    flatNumber(_mgD, _mgT, _mgYw, _mgZ0, _mgPx);
+                }
+                _mgN += 1;
+                _mgK += 1;
+            }
+        }
+    }
+
+    // The ruler down the right-hand edge: one straight vertical line, a tick and
+    // the bar number at every bar, scrolling with the picture.
+    //
+    // The line is *not* projected. Its x is key 127's right edge at the
+    // keyboard's own depth and it runs straight up to the horizon's screen y,
+    // because a ruler that converged with the picture would be unreadable at the
+    // far end. Its *ticks* are not approximate, though: each one is taken from
+    // the same projection the bar line above it uses, so a tick and its line are
+    // at the same height and the whole scale moves with the roll.
+    //
+    // The line's *colour* is the one thing that does not scroll: it is the song's
+    // progress, tick 0 at the bottom of the line and `Song.endTick` at the top,
+    // so the stroke is grey where the piece has not reached and filled from the
+    // bottom up where it has. Two readings of one line, and they are different
+    // questions: the ticks say "which bars are in front of me", the fill says
+    // "how far into this file am I".
+    //
+    // The marks stop at the end of the song -- a bar past it has nothing to count
+    // and the roll has no line there either (`measureLines`) -- but they stop by
+    // scrolling out into it, never by being squeezed onto a fixed scale.
+    private void measureRail() { // warp
+        _mgX = Screen.sx * Piano.fov * 4 / 3;                      // x = 240 at z = -180
+        _mgY0 = _fb;                                               // the key's back edge
+        _mgY1 = Screen.oy + Piano.tiltT + Piano.tiltS * ((Piano.fov - Piano.depth) / (-180 - Piano.depth));
+        if (Set.view == 1) {
+            _mgY1 = _ft;                                           // a flat field ends at the border
+        }
+        _mgEnd = Song.endTick;
+        if (_mgEnd < Player.beatsPerBar * 16) {
+            _mgEnd = Player.beatsPerBar * 16;                      // never divide by nothing
+        }
+        Pen.setPenSize(1 * Screen.sx);
+        Pen.setPenColor("#2c4a60");                                // the part still to come
+        seg(_mgX, _mgY0, _mgX, _mgY1);
+        // The played part, on the tick and not on the clock: a tempo change moves
+        // the seconds, never the bar. `Tick.pos` is the fractional playhead, so
+        // the fill creeps instead of stepping once a tick.
+        _mgFill = Tick.pos / _mgEnd;
+        if (_mgFill > 1) {
+            _mgFill = 1;
+        }
+        if (_mgFill > 0) {
+            Pen.setPenSize(2 * Screen.sx);
+            Pen.setPenColor("#6fb6d8");
+            seg(_mgX, _mgY0, _mgX, _mgY0 + _mgFill * (_mgY1 - _mgY0));
+        }
+        _mgSz = 1 * Screen.sx;
+        if (_mgSz < 1) {
+            _mgSz = 1;
+        }
+        Pen.setPenSize(_mgSz);
+        Pen.setPenColor("#8fb0c0");
+        _mgQ = Player.beatsPerBar * 16;
+        _mgS = Piano.depth / Piano.horizon;
+        _mgN = Operators.math("ceiling", Tick.pos / _mgQ);
+        _mgP = _mgY0 - 100;                                        // nothing drawn yet
+        _mgPt = _mgP;
+        _mgK = 0;
+        while (_mgK < 64) {
+            _mgA = _mgN * _mgQ - Tick.pos;
+            if (_mgA > Piano.horizon || _mgN * _mgQ > Song.endTick) {
+                _mgK = 64;                                         // past the horizon, or the song
+            } else {
+                if (Set.view == 1) {
+                    // Flat: the bar sits where the flat grid draws it, and a
+                    // tick is a fixed length because nothing recedes.
+                    flatXY(0, _mgA);
+                    _mgY = _fy;
+                    _mgW = 3 * _mgSz;
+                } else {
+                    _mgYw = _mgA * _mgS * -1;
+                    _mgZ = _mgYw - 180;
+                    _mgY = Screen.oy + Piano.tiltT + Piano.tiltS * ((Piano.fov + _mgYw) / _mgZ);
+                    // A tick is three world units long at that depth, so it
+                    // shrinks with the grid it belongs to.
+                    _mgW = Screen.sx * Piano.fov * 3 / -_mgZ;
+                    if (_mgW < 1) {
+                        _mgW = 1;
+                    }
+                }
+                // Ticks thin out with the same rule as the numbers, one step
+                // finer: fifteen bars inside a hundred pixels is a dashed
+                // line, not a scale.
+                if (_mgY - _mgPt >= 3 * _mgSz) {
+                    _mgPt = _mgY;
+                    Pen.setPenSize(_mgSz);
+                    seg(_mgX, _mgY, _mgX + _mgW, _mgY);
+                }
+                // The number is drawn only when the last one is far enough
+                // above: at fifteen bars in a hundred pixels every other one
+                // would sit on its neighbour, and a ruler that cannot be read
+                // is worse than a ruler with fewer marks.
+                if (_mgY - _mgP >= 8 * _mgSz) {
+                    _mgP = _mgY;
+                    _mgD = _mgN + 1;
+                    _mgT = _mgX + _mgW + 3 * _mgSz;            // left of the block
+                    miniNumber(_mgD, _mgT, _mgY - 2 * _mgSz, _mgSz);
+                }
+                _mgN += 1;
+                _mgK += 1;
+            }
+        }
+    }
+
+    // One straight pen stroke, in stage pixels.
+    private void seg(xa, ya, xb, yb) { // warp
+        Motion.setXY(xa, ya);
         Pen.penDown();
-        Motion.x = 200;
+        Motion.setXY(xb, yb);
         Pen.penUp();
+    }
+
+    // A 3 x 5 numeral lying in the note plane. `x, y, z` is the bottom left
+    // corner in world units, `p` one font pixel; a pixel row runs 0.8 * p
+    // along the plane's own (0, -1, -1) direction, up and away at once, which
+    // is what makes the digit read as painted on the surface the notes fly
+    // over rather than stuck on the glass.
+    //
+    // One function because the *rail*'s numbers are the same glyphs in screen
+    // space (see `miniDigit`): the two only differ in where the seven segments
+    // are put.
+    private void flatDigit(d, x, y, z, p) { // warp
+        if (d == 0) {
+            _mgM = 63;
+        } elif (d == 1) {
+            _mgM = 6;
+        } elif (d == 2) {
+            _mgM = 91;
+        } elif (d == 3) {
+            _mgM = 79;
+        } elif (d == 4) {
+            _mgM = 102;
+        } elif (d == 5) {
+            _mgM = 109;
+        } elif (d == 6) {
+            _mgM = 125;
+        } elif (d == 7) {
+            _mgM = 7;
+        } elif (d == 8) {
+            _mgM = 127;
+        } else {
+            _mgM = 111;
+        }
+        _mgFx0 = x;
+        _mgFx1 = x + 2 * p;
+        _mgFy0 = y;
+        _mgFy1 = y - 0.8 * p;
+        _mgFy2 = y - 1.6 * p;
+        _mgFz0 = z;
+        _mgFz1 = z - 0.8 * p;
+        _mgFz2 = z - 1.6 * p;
+        _mgI = 1;
+        repeat (7) {
+            if (Operators.math("floor", _mgM / _mgI) % 2 == 1) {
+                if (_mgI == 1) {                                  // A, the top
+                    flatSeg(_mgFx0, _mgFy2, _mgFz2, _mgFx1, _mgFy2, _mgFz2);
+                } elif (_mgI == 2) {                              // B
+                    flatSeg(_mgFx1, _mgFy2, _mgFz2, _mgFx1, _mgFy1, _mgFz1);
+                } elif (_mgI == 4) {                              // C
+                    flatSeg(_mgFx1, _mgFy1, _mgFz1, _mgFx1, _mgFy0, _mgFz0);
+                } elif (_mgI == 8) {                              // D, the bottom
+                    flatSeg(_mgFx0, _mgFy0, _mgFz0, _mgFx1, _mgFy0, _mgFz0);
+                } elif (_mgI == 16) {                             // E
+                    flatSeg(_mgFx0, _mgFy1, _mgFz1, _mgFx0, _mgFy0, _mgFz0);
+                } elif (_mgI == 32) {                             // F
+                    flatSeg(_mgFx0, _mgFy2, _mgFz2, _mgFx0, _mgFy1, _mgFz1);
+                } else {                                          // G, the middle
+                    flatSeg(_mgFx0, _mgFy1, _mgFz1, _mgFx1, _mgFy1, _mgFz1);
+                }
+            }
+            _mgI *= 2;
+        }
+    }
+
+    // One straight pen stroke through the projection.
+    private void flatSeg(xa, ya, za, xb, yb, zb) { // warp
+        goTo(xa, ya, za);
+        Pen.penDown();
+        goTo(xb, yb, zb);
+        Pen.penUp();
+    }
+
+    // The same 3 x 5 numeral in screen space, for the ruler: `x, y` is the
+    // bottom left corner and `sz` one pixel. Seven segments on the lattice
+    // x in {0, 2}, y in {0, 2, 4}, so a digit is at most seven strokes and
+    // there is no glyph table.
+    //
+    // `d` is one digit, not a number: a tenth numeral is a bar number read
+    // wrong, which is what a bar 100 used to be -- `floor(100 / 10)` is ten,
+    // ten is not on the lattice, and the `else` below drew it as a nine, so
+    // every bar from 100 to 199 was numbered one decade low. `miniNumber`
+    // splits the number instead.
+    private void miniDigit(d, x, y, sz) { // warp
+        if (d == 0) {
+            _mgM = 63;
+        } elif (d == 1) {
+            _mgM = 6;
+        } elif (d == 2) {
+            _mgM = 91;
+        } elif (d == 3) {
+            _mgM = 79;
+        } elif (d == 4) {
+            _mgM = 102;
+        } elif (d == 5) {
+            _mgM = 109;
+        } elif (d == 6) {
+            _mgM = 125;
+        } elif (d == 7) {
+            _mgM = 7;
+        } elif (d == 8) {
+            _mgM = 127;
+        } else {
+            _mgM = 111;
+        }
+        _mgI = 1;
+        repeat (7) {
+            if (Operators.math("floor", _mgM / _mgI) % 2 == 1) {
+                if (_mgI == 1) {                                  // A, the top
+                    seg(x, y + 4 * sz, x + 2 * sz, y + 4 * sz);
+                } elif (_mgI == 2) {                              // B
+                    seg(x + 2 * sz, y + 4 * sz, x + 2 * sz, y + 2 * sz);
+                } elif (_mgI == 4) {                              // C
+                    seg(x + 2 * sz, y + 2 * sz, x + 2 * sz, y);
+                } elif (_mgI == 8) {                              // D, the bottom
+                    seg(x, y, x + 2 * sz, y);
+                } elif (_mgI == 16) {                             // E
+                    seg(x, y, x, y + 2 * sz);
+                } elif (_mgI == 32) {                             // F
+                    seg(x, y + 2 * sz, x, y + 4 * sz);
+                } else {                                          // G, the middle
+                    seg(x, y + 2 * sz, x + 2 * sz, y + 2 * sz);
+                }
+            }
+            _mgI *= 2;
+        }
+    }
+
+    // `n`'s leading digit's place in `_mgB` and its digit count in `_mgG`: bar
+    // 7 is one digit on the ones, bar 100 is three on the hundreds. A bar
+    // number is not a fixed width -- a seven-minute song at 120 BPM is 210
+    // bars -- so the run is measured from the top instead of assumed to be two.
+    private void miniPlaces(n) { // warp
+        _mgV = Operators.round(n);
+        _mgB = 1;
+        _mgG = 1;
+        while (_mgB * 10 <= _mgV) {
+            _mgB = _mgB * 10;
+            _mgG += 1;
+        }
+    }
+
+    // `n` as a run of `miniDigit`s, left edge at `x` and bottom at `y`: a digit
+    // is 4 * `sz` wide (two pixels of lattice and two of air), so the run is
+    // `(4 * _mgG - 2) * sz` and a caller that wants it right-aligned can ask
+    // `miniPlaces` for the count first.
+    private void miniNumber(n, x, y, sz) { // warp
+        miniPlaces(n);
+        _mgE = 0;
+        while (_mgB >= 1) {
+            miniDigit(Operators.math("floor", _mgV / _mgB) % 10,
+                      x + 4 * _mgE * sz, y, sz);
+            _mgE += 1;
+            _mgB = _mgB / 10;
+        }
+    }
+
+    // The same run, lying in the note plane: `flatDigit` at each place.
+    private void flatNumber(n, x, y, z, p) { // warp
+        miniPlaces(n);
+        _mgE = 0;
+        while (_mgB >= 1) {
+            flatDigit(Operators.math("floor", _mgV / _mgB) % 10,
+                      x + 4 * _mgE * p, y, z, p);
+            _mgE += 1;
+            _mgB = _mgB / 10;
+        }
+    }
+
+    // The pen layer has no partial update, so the whole stage is painted over
+    // once a frame before the picture is rebuilt. This is the *background*, so
+    // it has to be the whole stage and not just the 480 x 360 the design was
+    // drawn at: a backdrop costume is placed at its own size and centred, so on
+    // a 720 x 480 stage the "dark" backdrop covers the middle and the rest of
+    // the stage stays white. Painting the measured stage instead is the only
+    // version that is right at every size -- and it is also the clear, which is
+    // why there is no `erase all` beside it.
+    // Who wrote this, along the bottom-left edge of the picture. It hangs off
+    // the keyboard's own back edge rather than off the stage, so it stays clear
+    // of the keys at any stage size and in either view -- the one corner the
+    // HUD, the icon, the roll and the notes never reach.
+    //
+    // Two lines, because the whole notice is 90-odd characters and the smallest
+    // stage is 480 wide; the face's own case markers do the rest ("^UID" is a
+    // word in capitals, and "~l" is a lowercase letter after an "@" -- a
+    // Scratch string cannot say which case it is in, so the drawing has to).
+    private void drawCredit() { // warp
+        pageLayout();
+        _cr = Screen.h / 2 - _fb - 5;
+        pageText("(C) 2025 lqx211  ·  All Rights ^Reserved",
+                 8, _cr - 12, "#3c4d5e", 0.74);
+        pageText("Bilibili ^UID 3546654972053873  ·  Git^H~ub @~lqx211  ·  Scratch @~kthreadd",
+                 8, _cr, "#3c4d5e", 0.74);
+    }
+
+    private void clearStage() { // warp
+        _top = Screen.h / 2;
+        _strip = 0;
+        if (Piano.fullClear == 0 && Set.hud > 0 && Set.debug == 0 && Daw.on == 0) {
+            // The HUD's strip is kept while the picture stays below it, so the
+            // text survives the repaint and is only rewritten when it changes.
+            //
+            // It is *only* safe while the horizon -- the highest thing the
+            // scene can paint, the bar line at `Piano.horizon` ticks -- is
+            // below the strip's bottom row. A depth tall enough to lift the
+            // horizon into the strip turns the strip into part of the picture,
+            // and keeping it then would leave the far end of the grid drawing
+            // over last frame's notes: the top of the stage comes out stale,
+            // or flashing when the HUD repaints over it at its own rate.
+            if (Screen.oy + Piano.tiltT + Piano.tiltS * ((Piano.fov - Piano.depth) / (-180 - Piano.depth)) <= Screen.h / 2 - Piano.hudH) {
+                _top = Screen.h / 2 - Piano.hudH;
+                _strip = 1;
+            }
+        }
+        Piano.fullClear = 0;
+        fillRows("#101418", _top, Screen.h / -2);
     }
 
     // One pen line per horizontal run of set pixels. The rv64 console walks the
     // 120 bits of a glyph box at run time, which a HUD that repaints four lines
     // every frame cannot afford; the runs are pre-computed, so a glyph costs the
     // thirteen strokes it has.
+    //
+    // Case is decided *here*, because it cannot be read from the string: a
+    // lookup is `item # of` and Scratch's comparison lower-cases both sides
+    // (`Cast.compare`), so "a" and "A" are the same query and the table always
+    // answers with the capital. The table is in ASCII order, though -- `A`..`Z`
+    // are cells 34..59 and a letter's lowercase glyph is exactly 32 cells
+    // further on -- so the glyph is chosen by rule instead: a letter is drawn
+    // lowercase unless it begins a word, which is the sentence case the HUD and
+    // the pages are written in. `^` before a word marks an acronym (^FPS, ^BPM,
+    // ^MIDI) and keeps it in capitals; it is zero width, a marker and not a
+    // glyph.
     private void text(message, x, y, color, size) { // warp
         Pen.setPenColor(color);
         Pen.setPenSize(size);
         _px = x;
         _col = 0;
+        _cells = 0;                    // characters that took a cell, for `termWrite`
+        _up = 1;                       // the next letter starts a sentence
+        _caps = 0;                     // "^" said this one is capitals
+        _word = 0;                     // "#" switches to word-initial capitals
         repeat (Operators.length(message)) {
             _col += 1;
             _ch = Operators.letterOf(_col, message);
-            _g = Font.chars.indexOf(_ch);
-            if (_g > 0) {
-                _a = Font.start.get(_g);
-                _b = Font.start.get(_g + 1);
-                while (_a < _b) {
-                    Motion.setXY(_px + Font.runs.get(_a) * size, y - Font.runs.get(_a + 1) * size);
-                    Pen.penDown();
-                    Motion.x = _px + (Font.runs.get(_a) + Font.runs.get(_a + 2)) * size - 1;
-                    Pen.penUp();
-                    _a += 3;
+            if (_ch == "^") {
+                _caps = 1;
+            } elif (_ch == "|") {
+                _up = 1;                   // one capital letter, zero width
+            } elif (_ch == "#") {
+                _word = 1;                 // word-initial capitals from here on
+            } else {
+                _g = Font.chars.indexOf(_ch);
+                if (_g > 0) {
+                    if (_g >= 34 && _g <= 59) {
+                        // A letter. Cell 34 is "A" and cell 59 is "Z"; a
+                        // lowercase letter lands on its capital here, so the
+                        // lowercase glyph is the cell 32 further on.
+                        if (_caps == 0 && _up == 0) {
+                            _g += 32;
+                        }
+                        _up = 0;
+                    } else {
+                        // Only the end of a sentence starts a capital; every
+                        // other mark leaves the flag alone, so a word after a
+                        // space is lowercase. The same rule as `pteGlyph`.
+                        if (_word == 1 || _ch == "." || _ch == "!" || _ch == "?") {
+                            _up = 1;
+                        }
+                        _caps = 0;
+                    }
+                    _a = Font.start.get(_g);
+                    _b = Font.start.get(_g + 1);
+                    while (_a < _b) {
+                        Motion.setXY(_px + Font.runs.get(_a) * size, y - Font.runs.get(_a + 1) * size);
+                        Pen.penDown();
+                        Motion.x = _px + (Font.runs.get(_a) + Font.runs.get(_a + 2)) * size - 1;
+                        Pen.penUp();
+                        _a += 3;
+                    }
+                    _px += 8 * size;
+                    _cells += 1;
+                } else {
+                    _caps = 0;             // a glyph the face lacks is not a full stop
+                    // The cell face is the console's: 8 x 15 of CP437, and not
+                    // one Chinese character in it. The page face is asked for
+                    // the character instead, and answers with the *same* face
+                    // the rest of the interface draws through -- so a setting
+                    // can be 中文字 and land on the grid, two cells wide, with
+                    // the value column still where it was.
+                    // Two cells of this grid are one Han character: ask for
+                    // an em of sixteen stage pixels a cell, not for a scale.
+                    pteEm(_ch, _px, y, color, 16 * size);
+                    _px += Pte.w;
+                    _cells += 2;
+                    Pen.setPenColor(color);
+                    Pen.setPenSize(size);
                 }
             }
-            _px += 8 * size;
         }
+        Piano.textCells = _cells;
     }
 
     // The debug block: five lines, left top, on the terminal's own row pitch.
@@ -299,25 +1411,102 @@ class piano {
     // pages in `settings.jsw` are on the same pitch, so the HUD and the debug
     // page read as the same screen.
     //
-    // Every label is drawn in capitals and is written in capitals here, because
-    // the pen font *cannot* tell case apart: `text` looks a character up with
-    // `Font.chars.indexOf`, and a Scratch list compares with `Cast.compare`,
-    // which lower-cases both sides for strings
-    // (`scratch-vm-develop/src/util/cast.js`). So `indexOf("a")` finds the "A"
-    // cell first and every lowercase letter draws as its capital. Writing the
-    // spec's `Tick:` here would be a comment that lies about the screen; the
-    // dynamic text (a title, a lyric) is the file's own and is drawn the same
-    // way.
+    // Case is a rule, not a lookup, and both faces share it: a Scratch list
+    // compares with `Cast.compare`, which lower-cases both sides
+    // (`scratch-vm-develop/src/util/cast.js`), so `chars.indexOf("a")` finds the
+    // "A" cell and a lookup can never answer a lowercase glyph. The engines pick
+    // the cell themselves -- a letter is lowercase unless it begins a word, and
+    // a "^" in the string marks an acronym (`^FPS`, `^BPM`, `^MIDI`) that stays
+    // in capitals. `Piano.hudLines` keeps the strings as they were handed over,
+    // markers and all, which is what the probe reads back.
     //
-    // Every glyph pixel is a pen stroke, so the block costs about 1,300 strokes
-    // and is rebuilt with the picture.
+    // Every glyph *run* is a pen stroke, and the pen layer is repainted whole
+    // once a tick -- so this block is not free. Measured on the full block, per
+    // step (a step is one repaint here): the console face was 1,962 strokes for
+    // the three short lines and 3,080 for all six, against 1,002 for the whole
+    // 3D scene beside them. The page face is 5.4x that (10,600 and 17,900) --
+    // it draws the ink of an 88-pixel bake, so a stem is sixty runs where a
+    // console glyph is a dozen. It costs no frames in a browser (41 fps on the
+    // console face, 43 on this one, same song), and it is the reason the credit
+    // line is a costume and not text. `Set.hud` therefore has three values, and
+    // the default is the short one:
+    //
+    //   0 OFF    nothing (the settings page and the debug page still exist)
+    //   1 SHORT  the clock and the frame rate -- the two lines that move
+    //   2 FULL   all five, the way this block was first written
+    //
+    // The two extra lines in FULL are the *static* facts about the file (its
+    // name, its size, the playhead in bars) and they are on the `D` page too,
+    // which is a read-only page that draws over the picture and is cheap to put
+    // up when it is wanted.
     // One line of the HUD block, `k` rows down from the top of the stage, on the
     // same pitch as the terminal's pages so the two screens share a rhythm.
-    private void hudText(k, message, color, size) { // warp
-        text(message, -232, 180 - 4 - k * Term.pitch, color, size);
+    //
+    // The face is the page's, not the console's: the playing screen and the
+    // settings page are one application, and the 8 x 15 cell grid next to a
+    // proportional Roboto reads as two. `pteAt` takes a *baseline* and a scale
+    // in ems (`Pte.em` = 11), so 1.25 gives a 13.75-pixel line inside the
+    // terminal's 17-pixel row, and the baseline sits ten pixels below the row's
+    // top edge -- where the console face's own baseline was, so the rows have
+    // not moved.
+    //
+    // The `D` page keeps `text`: it is a read-out, not the HUD, and it stays on
+    // the console grid with the mixer beside it.
+    //
+    // What the line *says* is kept in `Piano.hudLines` on the way past. The
+    // probe used to read the HUD back by matching glyph bitmaps, which worked
+    // because the console face is one 8 x 15 cell per character; a proportional
+    // face has no cells to match, so the string is recorded instead and the test
+    // asserts the line the player built rather than the ink it became.
+    private void hudText(k, message, color) { // warp
+        // `Piano.hudLines` is the screen's own copy of the line, so a marker the
+        // face consumes on the way to the pen is not in it: `#` is zero width, and
+        // a reader asking what the transport says must not be shown a hash the
+        // screen never draws. `^` and `|` are *not* stripped -- they are part of
+        // the line (`test_the_hud_lines_read_as_the_transport_it_is` asserts it),
+        // and the pause marker is two bars.
+        if (Operators.contains(message, "#")) {
+            _hz = "";
+            _q = 1;
+            while (_q <= Operators.length(message)) {
+                _hu = Operators.letterOf(_q, message);
+                if (_hu != "#") {
+                    _hz = join(_hz, _hu);
+                }
+                _q += 1;
+            }
+            Piano.hudLines.set(k + 1, _hz);
+        } else {
+            Piano.hudLines.set(k + 1, message);
+        }
+        // `pteAt`'s scale is stage pixels per *baked* pixel (`Pte.pz`, the
+        // face's own oversampling), so an em has to be multiplied through it --
+        // passing ems straight in draws the line eighty-eight pixels tall.
+        pteAt(message, -Screen.w / 2 + 8 * Term.size,
+              Screen.h / 2 - 4 * Term.size - k * Term.pitch * Term.size - 10 * Term.size,
+              color, Term.size * 1.25 * Pte.pz);
+    }
+
+    // Where the playhead is in the lyrics, kept up to date once a tick: the last
+    // line whose tick has passed. The cursor only moves forward except when the
+    // song is seeked back, where the tick test restarts it -- so this is a scan
+    // of the lyrics passed, not of the whole list.
+    private void lyricCursor() { // warp
+        if (Song.lyricCount > 0) {
+            if (Piano.lyric >= 1 && Song.LyricTick.get(Piano.lyric) > Tick.tick) {
+                Piano.lyric = 0;
+            }
+            while (Piano.lyric < Song.lyricCount && Song.LyricTick.get(Piano.lyric + 1) <= Tick.tick) {
+                Piano.lyric += 1;
+            }
+        }
     }
 
     private void hud() { // warp
+        // The pages fade by drawing at a partial alpha and `penInk` re-applies
+        // whatever is left over, so a page that was mid-fade when it closed
+        // would leave the whole HUD translucent. Nothing on this screen fades.
+        pageAlpha(0);
         // The playhead, in song seconds and not on the wall clock: a transport
         // shows where the *music* is, and it is what the tick count, the SMPTE
         // fields and the lyric cursor all have to agree with.
@@ -326,13 +1515,39 @@ class piano {
         clockText(_sec);
         _hl = join(_ht, "/");
         clockText(_now);
-        _hl = join(_hl, join(_ht, join(" TICK:", join(Tick.tick, join("/", Song.ticks)))));
-        _hl = join(_hl, join(" BPM:", Operators.round(Player.midiSpeed)));
-        hudText(0, _hl, "#ffffff", 1);
+        _hl = join(_hl, join(_ht, join(" Tick:", join(Tick.tick, join("/", Song.ticks)))));
+        // The tempo *as heard*, not the file's: a 50% practice pass is the song at
+        // half its tempo, and a transport that still says 198 is lying about what
+        // comes out of the speakers. The debug page keeps the file's own number --
+        // that page is a read-out of the file, this one is the transport.
+        _hl = join(_hl, join(" ^BPM:", Operators.round(Player.midiSpeed * Set.speed / 100)));
+        // A paused transport says so: the clock line freezes either way, and a
+        // picture that has simply stopped moving is indistinguishable from one
+        // that has hung. The marker goes on the line that stopped, so the cue is
+        // where the reader is already looking.
+        if (Tick.paused == 1) {
+            _hl = join("|| ", _hl);
+        }
+        hudText(0, _hl, "#ffffff");
 
-        _hl = join("FPS:", join(Piano.fps, join(" NPS:", join(Player.nps, " POLYPHONY:"))));
-        hudText(1, join(_hl, Player.voices), "#ffffff", 1);
+        // `^` because the word is mid-line: the face's case rule lowercases
+        // every word that does not begin a sentence, which is right for prose
+        // and wrong for a label in a transport. `^` keeps the *word* in the case
+        // it was written in; `|` would only capitalise its first letter.
+        tr(" ^Polyphony:", " 复音:");
+        _hl = join("^FPS:", join(Piano.fps, join(" ^NPS:", join(Player.nps, _tr))));
+        hudText(1, join(_hl, Player.voices), "#ffffff");
 
+        // How far through the score the playhead is, in notes. `notesPlayed`
+        // counts note-ons the clock has dispatched and `Song.notes` is the
+        // score, so this is the same progress the tick count shows -- one per
+        // note instead of one per 1/16 beat.
+        tr("Notes:", "音符:");
+        hudText(2, join(_tr, join(Player.notesPlayed, join("/", Song.notes))), "#9fc6d8");
+        // `hud` is a block, not a script: `stop this script` in here would stop
+        // the caller -- the render loop -- so the two extra lines are a branch,
+        // not an early exit.
+        if (Set.hud == 2) {
         // The position in the bar the way a sequencer writes it: measure, beat,
         // division within the beat, and ticks within the division -- Logic's
         // `1 1 1 1`. A measure is four beats and the player's grid is sixteen
@@ -348,29 +1563,26 @@ class piano {
         _hl = join(_hl, Term.text);
         termRight((_q % 4) * 60, 4);
         _hl = join(_hl, Term.text);
-        hudText(2, join("POS ", _hl), "#9fc6d8", 1);
+        tr("^POS ", "位置 ");
+        hudText(3, join(_tr, _hl), "#9fc6d8");
 
         // What the file was: the name it carried and how big it was. A paste
         // has no name of its own, and `loader.jsw` says so.
-        cutText(Song.title, 26);
-        _hl = join("MIDI \"", join(_ht, "\" ("));
-        _hl = join(_hl, join(Song.kb, " KB)"));
-        hudText(3, _hl, "#8fb0c0", 1);
+        cutText(join("#", Song.title), 26);
+        _hl = join("^MIDI \"", join(_ht, "\" ("));
+        _hl = join(_hl, join(Song.kb, " ^KB)"));
+        hudText(4, _hl, "#8fb0c0");
 
-        // The lyric the playhead is inside. The cursor only moves forward except
-        // when the song is seeked back, where the tick test restarts it -- so
-        // this is a scan of the lyrics passed, not of the whole list.
+        // The lyric the playhead is inside. The cursor was advanced here until
+        // the HUD grew a detail setting, and then a SHORT HUD never advanced it
+        // -- the cursor is *state*, not drawing, so `lyricCursor` runs once a
+        // tick whatever the HUD shows and this only prints the answer.
         if (Song.lyricCount > 0) {
-            if (Piano.lyric >= 1 && Song.LyricTick.get(Piano.lyric) > Tick.tick) {
-                Piano.lyric = 0;
-            }
-            while (Piano.lyric < Song.lyricCount && Song.LyricTick.get(Piano.lyric + 1) <= Tick.tick) {
-                Piano.lyric += 1;
-            }
             if (Piano.lyric >= 1) {
-                cutText(Song.LyricText.get(Piano.lyric), 40);
-                hudText(4, join("-> ", _ht), "#ffd479", 1);
+                cutText(join("#", Song.LyricText.get(Piano.lyric)), 40);
+                hudText(5, join("-> ", _ht), "#ffd479");
             }
+        }
         }
     }
 
@@ -415,29 +1627,44 @@ class piano {
     }
 
     private void measureFps() {
-        // The example measures the frame rate the same way -- frames over the
-        // time they took -- and `Piano.ticks` is the loop's own counter, reset
-        // by each measurement.
+        // The picture's frame rate, over a half-second window: how many times
+        // the pen layer was actually rebuilt. Counting loop iterations here was
+        // wrong by four orders of magnitude -- turbo mode runs thousands of
+        // `wait 0` passes per painted frame, so the HUD showed 1,300,000 FPS
+        // while the screen was at ten. `Piano.ticks` counts repaints now.
         _now = Sensing.daysSince2000();
         _d = (_now - Piano.clock) * 86400;
-        if (_d > 0) {
-            // The frame rate is the loop's, not the repaint's: the picture is
-            // deliberately throttled to Piano.redraw and would otherwise
-            // report itself as the engine's speed.
+        if (_d >= 0.5) {
             Piano.fps = Operators.math("ceiling", Piano.ticks / _d);
+            Piano.clock = _now;
+            Piano.ticks = 0;
         }
-        Piano.clock = _now;
-        Piano.ticks = 0;
-        // Notes a second over the last whole second. Measured on the wall clock
-        // because that is what a second is to the machine -- the song's own
-        // seconds run slower when the player cannot keep up, and the point of
-        // this number is to show that. It lives here and not in the HUD because
-        // the debug page reads it too, and the HUD is not drawn while the debug
-        // page is up.
-        _sec = Sensing.timer();
-        if (_sec - Piano.npsAt >= 1) {
-            Player.nps = Player.notesPlayed - Piano.npsNote;
-            Piano.npsNote = Player.notesPlayed;
+        // Notes a second, over one whole second of *music*. Two things made the
+        // wall clock the wrong denominator:
+        //
+        //   * a stalled frame catches up several ticks at once, so a second of
+        //     wall time carries two or three seconds of song and the rate read
+        //     two or three times too high;
+        //   * a black MIDI dispatches its notes as fast as the clock can walk
+        //     them, so the display sat at fivve digits (15,146 on one file)
+        //     while the voice budget was sounding a few dozen -- the number
+        //     measured the file, not the player.
+        //
+        // So: song seconds, and only the notes that *sounded*. `Player.skipped`
+        // is the notes dispatch refused (no voice, or outside `blackLo`/`Hi`),
+        // which is exactly the difference between the score and what was heard.
+        // It lives here and not in the HUD because the debug page reads it too,
+        // and the HUD is not drawn while the debug page is up.
+        Piano.heard = Player.notesPlayed - Player.skipped;
+        _sec = Tick.tick * 60 / (16 * Player.midiSpeed);
+        _d = _sec - Piano.npsAt;
+        if (_d >= 1) {
+            _now = Piano.heard - Piano.npsNote;
+            if (_now < 0) {
+                _now = 0;
+            }
+            Player.nps = Operators.round(_now / _d);
+            Piano.npsNote = Piano.heard;
             Piano.npsAt = _sec;
         }
     }
@@ -445,6 +1672,9 @@ class piano {
     metadata greenFlag pos 0,0;
     public void greenFlag() {
         Looks.switchBackdrop("dark");
+        // Before the first frame: every coordinate below is derived from the
+        // stage the player actually handed us.
+        screenMeasure();
         Piano.total = Operators.round(Song.ticks * 60 / (16 * Song.tempo));
         Piano.clock = Sensing.daysSince2000();
         // The green flag restarts the project timer at 0, but `Piano.drawn`
@@ -453,6 +1683,9 @@ class piano {
         // larger number from a smaller one and draw nothing at all until the
         // timer caught up. A played song leaves it minutes ahead.
         Piano.drawn = -1;
+        Piano.frameTick = -1;
+        Piano.fullClear = 1;
+        Piano.hudDirty = 1;
         // The page starts closed; the knobs themselves are the user's, and a
         // song restarted from the green flag keeps them.
         Set.open = 0;
@@ -460,38 +1693,163 @@ class piano {
         Pen.eraseAll();
         _frame = 0;
         Piano.ticks = 0;
+        Piano.paints = 0;
         while (1) {
-            Piano.ticks += 1;
+            // A player can fit its pane before it applies the project's stage
+            // size, and a window can be dragged after that. Re-measure on the
+            // clock, not on a pass count. A `wait 0` is one
+            // *sequencer pass*, and in turbo mode this loop is stepped many
+            // times per frame (measured: 119), so a 120-pass counter measured
+            // the stage 600 times a second -- four walks of up to four thousand
+            // `touching edge` queries each, against the renderer's own bounds.
+            // That was the stutter: the picture and the clock were both waiting
+            // behind it. Two seconds is what the i386 card uses for the same
+            // reason.
+            Screen.frames += 1;
+            if (_now - Screen.at >= 2) {
+                Screen.at = _now;
+                _sw = Screen.w;
+                _sh = Screen.h;
+                screenMeasure();
+                if (Screen.w != _sw || Screen.h != _sh) {
+                    Set.dirty = 1;
+                }
+            }
             settingsPoll();
-            if (Set.open == 1) {
-                // The settings page owns the layer while it is up. It is painted
-                // when something changes, plus twice a second for the live line
-                // -- a full terminal screen every frame would be four thousand
-                // pen strokes, which is the whole 3D view and then some.
+            if (Set.open == 1 || Home.open == 1) {
+                // A page owns the layer while it is up: the settings page, or
+                // the menu the player opens on. It is painted when something
+                // changes, plus twice a second for whatever is live on it -- a
+                // full page every frame would be four thousand pen strokes,
+                // which is the whole 3D view and then some.
+                //
+                // A fade is the exception: the page is drawn *at* `Set.fade`
+                // (100 invisible, 0 solid), so while that number is moving it
+                // has to be repainted for the movement to be seen -- but a page
+                // costs a whole frame's budget, so it is repainted every
+                // `Set.fadeStep` seconds rather than every frame.
                 _now = Sensing.timer();
-                if (Set.dirty == 1 || _now - Set.painted >= 0.5) {
+                pageFadeStep();
+                _pgPaint = 0;
+                if (Set.fade > 0 && Set.fade < 100) {
+                    if (_now - Set.painted >= Set.fadeStep) {
+                        _pgPaint = 1;
+                    }
+                } elif (Home.open == 1 && Home.page == 2 && (Home.load == 0 || Home.load == 4)) {
+                    // The load screen's spinner turns, and the filter page counts,
+                    // so both are painted fifteen times a second rather than
+                    // five: a screen that moves in half-second steps reads as a
+                    // stalled one.
+                    if (_now - Set.painted >= 0.066) {
+                        _pgPaint = 1;
+                    }
+                } elif (Set.dirty == 1 || _now - Set.painted >= 0.5) {
+                    _pgPaint = 1;
+                }
+                if (_pgPaint == 1) {
                     Set.dirty = 0;
                     Set.painted = _now;
-                    settingsPage();
+                    pageAlpha(Set.fade);
+                    if (Set.open == 1) {
+                        settingsPage();
+                    } else {
+                        homePage();
+                    }
+                    pageAlpha(0);
                     _frame += 1;
+                    // The dialog is drawn *here* as well as in the picture
+                    // branch, because a question can be asked from this page --
+                    // the View row, or `V` -- and the page is the branch that
+                    // owns the layer while it is up. With the draw only at the
+                    // end of the picture branch, asking from the page put a
+                    // modal on screen that nothing painted: `dawPoll` took every
+                    // click and no button was there to take it. Solid, because
+                    // `pageAlpha(0)` above has just put the ink back, and last,
+                    // because a question is above whatever it is about.
+                    if (Daw.open > 0) {
+                        dawDraw();
+                    }
                 }
+                // Last, because it is what closes the page when its fade is
+                // over: painting it one more time, invisible, would be a wasted
+                // frame and a page drawn from a state that no longer exists.
+                pageCheckLeave();
             } else {
                 // One repaint a frame, and how many frames a second is decided
                 // by the wall clock rather than by `wait 0.016`: a `wait` with
                 // a duration is retried by the sequencer until it elapses, which
                 // spends the frame's whole work budget doing nothing. `wait 0`
                 // yields exactly one frame and costs nothing.
+                // The picture is a function of `Tick.pos`, the fractional
+                // clock, so it is drawn on `Piano.redraw` alone: a slow song
+                // ticks eight times a second and the pen can still draw thirty
+                // frames of it, and one frame per tick made the whole roll move
+                // in slow-motion steps. The tick comparison the gate used to
+                // have existed because the position *was* the tick.
                 _now = Sensing.timer();
-                if (_now - Piano.drawn >= Piano.redraw) {
+                // The DAW is not a picture of a moving thing: it is a still
+                // arrange window with a cursor on top of it, and the cursor has
+                // a sprite of its own. So it is repainted when *it* changes -- a
+                // tick of the transport clock, a pixel of scroll, a control
+                // under the pointer -- and not thirty thousand strokes a frame
+                // for a screen that is the same screen. `Piano.drawn = -1` is
+                // the widget set's way of forcing one, and it still does.
+                _dwRedraw = 1;
+                if (Daw.on == 1) {
+                    dawSig();
+                    if (Piano.dawSig == _dwSig && Piano.drawn >= 0) {
+                        _dwRedraw = 0;
+                    }
+                }
+                if (_dwRedraw == 1 && _now - Piano.drawn >= Piano.redraw) {
+                    Piano.dawSig = _dwSig;
+                    Piano.frameTick = Tick.tick;
                     Piano.drawn = _now;
+                    // The camera's stretch, once a frame: `goTo` is the hot path
+                    // and must not recompute it per point.
+                    Piano.tiltS = Screen.sy * Piano.fov * Piano.tilt;
+                    Piano.tiltT = Screen.sy * Piano.fov * (1 - Piano.tilt) * (Piano.fov / -180);
                     clearStage();
-                    if (Set.keys == 1) {
+                    if (Daw.on == 1) {
+                        // The DAW is the screen: no keys, no grid, no falling
+                        // notes. Calling `dawScene` here and branching past the
+                        // roll below is what "the entire piano UI is gone" means
+                        // in code.
+                        dawScene();
+                        _dwFrame = 1;
+                    } else {
+                        _dwFrame = 0;
+                    }
+                    if (_dwFrame == 0 && Set.keys == 1) {
                         drawKeys(0);
                         drawKeys(1);
                     }
-                    drawNotes();
-                    hitLine();
+                    // The flat view's three numbers, once a frame: the landing
+                    // line depends on the tilt and the top on the HUD strip, and
+                    // both can move between frames.
+                    flatFit();
+                    // The credit line's y, for the sprite that draws it: above
+                    // the *black* keys, which stand a dozen world units in front
+                    // of the white ones' back edge `_fb` names -- and it moves
+                    // with the tilt, so the two stay level.
+                    Piano.creditY = _fb + 22;
+                    if (_dwFrame == 0) {
+                        if (Set.view == 1) {
+                            measureLines2();       // behind the notes: a grid
+                            sideRails2();          // the roll's two edges
+                            drawNotes();
+                            measureLabels2();      // on top: the grid's numbers
+                        } else {
+                            measureLines();        // behind the notes: a grid
+                            sideRails();           // the roll's two edges
+                            drawNotes();
+                            measureLabels();       // on top: the grid's numbers
+                        }
+                        measureRail();             // on top: the scale and progress
+                    }
                     _frame += 1;
+                    Piano.ticks += 1;
+                    Piano.paints += 1;
                     measureFps();
                     // The text is drawn last and has no paper: the picture above
                     // is the background, and the layer is cleared whole at the
@@ -499,10 +1857,62 @@ class piano {
                     // rather than erased and redrawn. The debug page replaces
                     // the HUD -- it is the same numbers with the mixer beside
                     // them, and two blocks on one corner would fight.
-                    if (Set.debug == 1) {
+                    lyricCursor();
+                    if (_dwFrame == 1) {
+                        // The DAW's own bar carries all of it; the HUD would be a
+                        // second transport in the corner of the first one.
+                        _hp = 0;
+                    } elif (Set.debug == 1) {
                         dbgPage();
-                    } elif (Set.hud == 1) {
-                        hud();
+                    } elif (Set.hud > 0) {
+                        // Every tick, because the clock and the tick count are
+                        // what the picture beside them is showing: a transport
+                        // that steps five times a second reads as a lagging
+                        // display, and the numbers no longer line up with the
+                        // frame they sit on.
+                        //
+                        // A black MIDI is the exception. There the frame is
+                        // already the ceiling -- thousands of notes a second
+                        // against one pen layer -- and the HUD costs more
+                        // strokes than the notes, the keys and the background
+                        // together, so it keeps the five-a-second rate.
+                        // `Sensing.timer()`, not `_now`: `measureFps` has just
+                        // overwritten `_now` with `days since 2000` (nine
+                        // thousand *days*), and comparing that with a timer in
+                        // seconds never fires again.
+                        // ...and so is a frame whose strip the scene reached
+                        // into: `clearStage` cleared it, so a throttled HUD
+                        // would blink in and out of the picture five times a
+                        // second.
+                        //
+                        // ...and this is also the rate for every other song,
+                        // which it was not: the face is proportional now, and a
+                        // full HUD costs about seventeen thousand strokes a
+                        // frame -- measured, against three thousand seven
+                        // hundred for the whole 3D scene behind it. Repainting
+                        // it thirty times a second was ninety per cent of what
+                        // the player did, and the frame gate below is what the
+                        // reader feels as a laggy screen.
+                        _hp = Piano.hudDirty == 1 || _strip == 0 || Sensing.timer() - Piano.hudAt >= Piano.hudRate;
+                        if (_hp == 1) {
+                            Piano.hudDirty = 0;
+                            Piano.hudAt = Sensing.timer();
+                            Piano.hudPaints += 1;
+                            if (_strip == 1) {
+                                fillRows("#101418", Screen.h / 2, Screen.h / 2 - Piano.hudH);
+                            }
+                            hud();
+                        }
+                    }
+                    // The way into the settings page for a reader with no
+                    // keyboard, drawn every frame and not on the HUD's gate: it
+                    // has to be there when the HUD is off, and it is what tells
+                    // the pointer the page exists.
+                    settingsIconDraw();
+                    // The dialog is the last thing drawn, over page, picture and
+                    // HUD alike: a question is above whatever it is about.
+                    if (Daw.open > 0) {
+                        dawDraw();
                     }
                 }
             }
@@ -514,5 +1924,8 @@ class piano {
     // player's. Both are body includes: a pen layer belongs to one sprite and
     // Scratch cannot call a block on another one.
     include "terminal.inc.jsw"
+    include "pte.inc.jsw"
     include "settings.jsw"
+    include "home.jsw"
+    include "daw.jsw"
 }

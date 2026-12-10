@@ -31,6 +31,7 @@ from .extension_blocks import EXTENSION_BLOCKS
 from .gtm_blocks import GTM_BLOCKS
 from .keysim_blocks import KEYSIM_BLOCKS
 from .opcodes import BOOLEAN, COLOR, MATH_NUM, TEXT
+from .penplus_blocks import PENPLUS_EXTENSION, PENPLUS_NAMES
 from .pishi_blocks import PISHI_BLOCKS
 
 #: The feature that turns the pishi.ai extensions on.
@@ -307,6 +308,21 @@ _alias("Util", "stringToBoolean", "stringToBoolean", ["string"])
 _alias("Util", "pi", "pi")
 _alias("Util", "now", "currentMillisecond")
 _alias("Util", "newline", "newline")
+
+
+# -- Pen+ (penP) ------------------------------------------------------------
+# All 86 blocks, one name each, no arguments pinned: `penplus_blocks.py` argues
+# the names and carries the dropdown tables. The argument list is the block's
+# own, in the block's order, so it is read from the catalogue instead of being
+# written out a second time -- a name and an arity that disagree is not a
+# mistake this file can make.
+for _opcode, _method in PENPLUS_NAMES.items():
+    _alias(
+        "PenPlus",
+        _method,
+        _opcode,
+        [arg[0] for arg in EXTENSION_BLOCKS[PENPLUS_EXTENSION]["blocks"][_opcode]["args"]],
+    )
 
 
 @dataclass(frozen=True)

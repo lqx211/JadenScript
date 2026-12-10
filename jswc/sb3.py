@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 from .ir import Project, Target
+from .minify import minify_project
 
 DEFAULT_COSTUME_NAME = "costume1"
 DEFAULT_SVG = (
@@ -80,7 +81,7 @@ def target_json(target: Target, layer_order: int, asset_id: str,
     return data
 
 
-def build_project_dict(project: Project) -> tuple[dict, str]:
+def build_project_dict(project: Project, minify: bool = False) -> tuple[dict, str]:
     asset_id = hashlib.md5(DEFAULT_SVG).hexdigest()
     # layerOrder has to be unique; keep the stored order and fill the gaps.
     taken = {t.layer_order for t in project.targets if t.layer_order}
@@ -101,6 +102,9 @@ def build_project_dict(project: Project) -> tuple[dict, str]:
         # TurboWarp needs the URL for every extension it does not ship with,
         # otherwise loading aborts with "Unknown extension: <id>".
         data["extensionURLs"] = dict(project.extension_urls)
+    if minify:
+        # Last, so it sees the project exactly as it would be written.
+        minify_project(data, {name: len(payload) for name, payload in project.assets.items()})
     return data, asset_id
 
 
@@ -108,14 +112,14 @@ def _uses_placeholder(project: Project) -> bool:
     return any(not target.costumes for target in project.targets)
 
 
-def sb3_bytes(project: Project) -> bytes:
+def sb3_bytes(project: Project, minify: bool = False) -> bytes:
     """The project as a zipped ``.sb3``, in memory.
 
     ``--html`` needs the bytes rather than a path (the packager reads a
     complete project), and ``--project-json --html`` writes no archive at all,
     so the zip has to be buildable without touching the filesystem.
     """
-    data, asset_id = build_project_dict(project)
+    data, asset_id = build_project_dict(project, minify=minify)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("project.json", json.dumps(data, separators=(",", ":"), ensure_ascii=False))
@@ -127,16 +131,18 @@ def sb3_bytes(project: Project) -> bytes:
     return buffer.getvalue()
 
 
-def write_sb3(project: Project, path: str | Path) -> tuple[Path, dict]:
+def write_sb3(project: Project, path: str | Path,
+              minify: bool = False) -> tuple[Path, dict]:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(sb3_bytes(project))
-    data, _asset_id = build_project_dict(project)
+    path.write_bytes(sb3_bytes(project, minify=minify))
+    data, _asset_id = build_project_dict(project, minify=minify)
     return path, data
 
 
-def write_project_json(project: Project, path: str | Path) -> Path:
-    data, _ = build_project_dict(project)
+def write_project_json(project: Project, path: str | Path,
+                       minify: bool = False) -> Path:
+    data, _ = build_project_dict(project, minify=minify)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")

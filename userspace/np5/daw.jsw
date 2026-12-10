@@ -1,0 +1,3617 @@
+// ---- the DAW ---------------------------------------------------------------
+//
+// The third view: not another way to draw the roll, another *application* in
+// the same project. The piano tells you what the song looks like; a DAW tells
+// you what it is made of -- which parts, which instruments, who comes in when,
+// and which one is too loud. Everything on the screen is ours: the chrome, the
+// palette (#4da3ff, the settings page's own accent), the face (PTE/Roboto).
+//
+// It is **read only** in V5: you can watch, hear, solo and mute. Drawing notes
+// is not a view, it is an editor -- it needs an override table over the baked
+// `Note.*` and a re-plan of the song, and that is a later version's work.
+//
+// Three gates stand between the reader and it, in the order of how fundamental
+// they are, and none of them is a surprise once you are inside:
+//
+//   1. BLACK MIDI is refused outright. The picture in DAW mode is *the notes*,
+//      and a black MIDI has hundreds of thousands of them: there is no window
+//      that shows a hundred thousand notes, and the player is already thinning
+//      the sound to survive. The mode would be a grey rectangle.
+//   2. Too many notes (over 20,000) is refused for the same reason, at the
+//      scale of an ordinary heavy file rather than a black MIDI.
+//   3. A stage smaller than 640 x 480 is refused: the page is laid out in design
+//      pixels (one stage pixel each), so a DAW on 480 x 360 is a piano roll with
+//      no room for its tracks -- the interface, not the music, would not fit.
+//
+// Pass all three and the reader still gets a warning, because the honest answer
+// is that this is the most expensive thing the project draws: the pen layer has
+// no partial update, so a DAW frame is a whole screen of strokes against a
+// thousand for the 3D scene. On a fast machine it is smooth; on a slow one it is
+// a slideshow. Saying so before switching is the difference between a feature
+// and a trap.
+//
+// The dialog is a macOS one: centred over the picture, a drop shadow, a title
+// with an icon, the body, and buttons that answer to the keyboard and the
+// pointer both. It floats over whatever is underneath and the song keeps
+// playing -- it is a question, not a mode.
+
+// Ask for DAW mode. Called by the View row and by V. It *never* switches by
+// itself: every path in goes through `dawEnter`, and that is only reached from
+// the Yes button.
+private void dawAsk() { // warp
+    Daw.reason = 0;
+    if (Player.black == 1) {
+        Daw.reason = 1;
+    } elif (Song.notes > 20000) {
+        Daw.reason = 2;
+    } elif (Screen.w < 640 || Screen.h < 480) {
+        Daw.reason = 3;
+    }
+    Daw.open = 2;                  // refused: one OK
+    Daw.sel = 1;
+    if (Daw.reason == 0) {
+        Daw.open = 1;              // the warning: Yes / No
+        Daw.sel = 0;               // and No is the one under the return key
+    }
+    Daw.hover = 0;
+    // The click that opened this dialog is still down for a frame or two. Marking
+    // the pointer as already seen is what stops that click from answering the
+    // dialog it opened -- a warning that dismisses itself is worse than none.
+    Daw.down = 1;
+    // The entrance, from the top: the dim starts transparent and the panel
+    // starts above its place. `animAt` is read again on the first step, so a
+    // question asked between two passes does not owe the loop a backlog.
+    Daw.anim = 0;
+    Daw.bye = 0;
+    Daw.pend = 0;
+    Daw.steps = 0;
+    Daw.animAt = Sensing.timer();
+    Set.dirty = 1;
+    Piano.drawn = -1;              // the dialog is drawn over a fresh picture
+}
+
+// The entrance and the exit, one step each pass: the progress is wall-clock, so
+// a page that repaints five times a second and a picture at fifty both arrive in
+// the same 0.24 seconds -- the page just shows fewer frames of the way.
+private void dawAnimStep() { // warp
+    _dwDt = Sensing.timer() - Daw.animAt;
+    if (_dwDt < 0) {
+        _dwDt = 0;                 // the timer can be reset between passes
+    }
+    Daw.animAt = Sensing.timer();
+    if (Daw.bye > 0) {
+        Daw.bye = Daw.bye + _dwDt / Daw.byeSec;
+        if (Daw.bye >= 1) {
+            dawFinish();
+        } else {
+            dawRepaint();
+        }
+        return;
+    }
+    if (Daw.anim < 1) {
+        Daw.anim = Daw.anim + _dwDt / Daw.animSec;
+        if (Daw.anim > 1) {
+            Daw.anim = 1;
+        }
+        Daw.steps += 1;
+        dawRepaint();
+    }
+}
+
+// A repaint, from whichever branch owns the layer: the page paints on its dirty
+// flag, the picture on `Piano.drawn`. Both are set -- only one of them is read.
+private void dawRepaint() { // warp
+    Set.dirty = 1;
+    Piano.drawn = -1;
+}
+
+// The answer, at the *end* of the exit: the panel shrinks away first, so the two
+// answers are drawn and then acted on rather than acted on and then drawn.
+private void dawAnswer(what) { // warp
+    if (Daw.bye > 0) {
+        return;                    // one answer per question
+    }
+    Daw.pend = what;
+    Daw.bye = 0.0001;
+    Daw.hover = 0;
+    dawRepaint();
+}
+
+// "Are you sure you want to quit?": the dialog `Q` opens, which is the way *out*
+// of the whole player rather than out of the DAW (`V` does that, and it does not
+// ask). No is the default, because Enter is the reflex and a player that stops
+// because someone pressed Enter is a player that lost the song they loaded.
+private void dawAskQuit() { // warp
+    Daw.ask = 1;
+    Daw.reason = 4;
+    Daw.open = 1;                  // Yes / No
+    Daw.sel = 0;                   // and No is the one under the return key
+    Daw.hover = 0;
+    Daw.down = 1;
+    Daw.anim = 0;
+    Daw.bye = 0;
+    Daw.pend = 0;
+    Daw.steps = 0;
+    Daw.animAt = Sensing.timer();
+    Set.dirty = 1;
+    Piano.drawn = -1;
+}
+
+// Yes on the quit: the same ending `Q` has in the roll, so the two cannot drift
+// apart -- stop the performance, tell the voices, and let `core.jsw` reopen the
+// menu. The DAW state is cleared first: a screen that is about to be replaced by
+// the menu must not still be `on` when the next song starts.
+private void dawQuitNow() { // warp
+    Daw.open = 0;
+    Daw.ask = 0;
+    Daw.menu = 0;
+    Daw.help = 0;
+    Daw.tip = 0;
+    Daw.rail = 0;
+    Daw.on = 0;
+    Set.view = 0;
+    Set.open = 0;
+    Set.debug = 0;
+    Set.held = "";
+    Piano.fullClear = 1;
+    Piano.hudDirty = 1;
+    Piano.drawn = -1;
+    Set.dirty = 1;
+    Tick.quit = 1;
+    Tick.active = 0;
+    Control.broadcast("playerStop");
+}
+
+private void dawFinish() { // warp
+    _dwAn = Daw.pend;
+    Daw.pend = 0;
+    Daw.bye = 0;
+    Daw.anim = 1;
+    if (_dwAn == 2) {
+        if (Daw.ask == 1) {
+            dawQuitNow();
+        } else {
+            dawEnter();
+        }
+    } else {
+        dawCancel();
+    }
+    Daw.ask = 0;
+}
+
+// The entrance's curve: `easeOutBack`, which goes a little past its target and
+// settles back onto it. That overshoot is the whole difference between "the
+// window slid in" and "the window was always there", and it is three multiplies.
+private void dawEase(t) { // warp
+    _dwAn = t;
+    if (_dwAn < 0) {
+        _dwAn = 0;
+    }
+    if (_dwAn > 1) {
+        _dwAn = 1;
+    }
+    _dwEx = _dwAn - 1;
+    _dwEx2 = _dwEx * _dwEx;
+    _dwE = 1 + 2.70158 * _dwEx2 * _dwEx + 1.70158 * _dwEx2;
+}
+
+// The backdrop: the whole screen, in near-black, at whatever transparency the
+// entrance has reached. One `pageFill` -- the pen has no other way to say
+// "everything behind this is out of focus".
+private void dawDim() { // warp
+    if (_dwDimA >= 99) {
+        return;
+    }
+    Daw.dims += 1;
+    pageAlpha(_dwDimA);
+    pageFill("#05070a", 0, 0, Pte.wide, Screen.h);
+    pageAlpha(0);
+}
+
+// The two buttons, in design pixels, into `_dwYesX/_dwNoX/_dwBtnY`: one column
+// on the right, the primary last. Both the drawing and the hit test ask this,
+// so they cannot disagree about where a button is.
+private void dawButtons() { // warp
+    _dwBtnW = 92;
+    _dwBtnH = 28;
+    _dwBtnX1 = _dwX0 + _dwW - 18;
+    _dwBtnY = _dwY0 + _dwH - 18 - _dwBtnH;
+    _dwYesX = _dwBtnX1 - _dwBtnW;
+    _dwNoX = _dwYesX - 12 - _dwBtnW;
+    if (Daw.open == 2) {
+        _dwNoX = _dwYesX;          // a refusal has one button, in the same place
+    }
+}
+
+// The panel's box, in design pixels, centred on the stage.
+private void dawBox() { // warp
+    _dwW = 420;
+    _dwH = 196;
+    if (Pte.wide < _dwW + 24) {
+        _dwW = Pte.wide - 24;      // narrower stage: the panel gives way, not the text
+    }
+    _dwX0 = (Pte.wide - _dwW) / 2;
+    _dwY0 = (Screen.h - _dwH) / 2;
+    dawButtons();
+}
+
+// One line of the dialog's body, `n` rows down from the title rule, wrapped at
+// the panel's width. Returns how many rows it used, so the caller can keep the
+// next line below it -- a long file name must not run into the buttons.
+private void dawLine(s, n, ink, scale) { // warp
+    pageText(s, _dwX0 + 18, _dwY0 + 78 + n * 20, ink, scale);
+}
+
+private void dawDraw() { // warp
+    pageLayout();
+    Daw.paints += 1;
+    dawBox();
+    // The pose, from the progress: the entrance eased (with its overshoot), and
+    // the exit the same curve run backwards. One number drives the panel's
+    // offset, its ink and the backdrop, so the three cannot drift apart.
+    _dwProg = Daw.anim;
+    if (Daw.bye > 0) {
+        _dwProg = 1 - Daw.bye;
+    }
+    dawEase(_dwProg);
+    _dwDy = (1 - _dwE) * -30;
+    _dwBtnDy = 8 * (1 - _dwE);
+    // Ink and backdrop are *transparency*: 0 is solid, 100 is gone. The panel
+    // becomes opaque over the first half of the entrance, the buttons in the
+    // second -- a modal that presents its question and *then* its answer reads
+    // as one sentence rather than as three things at once. And the backdrop is
+    // never fully solid, or the page behind it would be a black rectangle
+    // rather than a screen that has gone out of focus.
+    _dwA = 78 * (1 - _dwProg * 2.4);
+    if (_dwA < 0) {
+        _dwA = 0;
+    }
+    _dwDimA = 100 - 47 * (_dwProg * 2.6);
+    if (_dwDimA < 53) {
+        _dwDimA = 53;
+    }
+    _dwBtnA = 70 * (1 - (_dwProg - 0.32) * 2.2);
+    if (_dwBtnA < 0) {
+        _dwBtnA = 0;
+    }
+    dawDim();
+    // The drop shadow, two bands deep -- and the panel, both riding the pose.
+    _dwY0 = _dwY0 + _dwDy;
+    pageAlpha(_dwA);
+    pageFill("#0a0d12", _dwX0 + 4, _dwY0 + 12, _dwX0 + _dwW + 8, _dwY0 + _dwH + 16);
+    pageFill("#12161c", _dwX0 + 2, _dwY0 + 6, _dwX0 + _dwW + 4, _dwY0 + _dwH + 8);
+    pageFill("#1c222b", _dwX0, _dwY0, _dwX0 + _dwW, _dwY0 + _dwH);
+    pageRule("#39434f", _dwX0 + 1, _dwY0, _dwX0 + _dwW - 1, _dwY0, 1);
+    pageRule("#2b3441", _dwX0 + _dwW, _dwY0, _dwX0 + _dwW, _dwY0 + _dwH, 1);
+    pageRule("#2b3441", _dwX0, _dwY0 + _dwH, _dwX0 + _dwW, _dwY0 + _dwH, 1);
+    pageRule("#2b3441", _dwX0, _dwY0, _dwX0, _dwY0 + _dwH, 1);
+
+    // The icon, popped: a scale that starts at half size and overshoots with the
+    // panel, plus a halo behind it that fades as the panel arrives. Drawn, not
+    // typed -- the face's "▲" cell is an empty box, and a box with an X in it is
+    // the one thing a warning must not look like.
+    _dwInk = "#ffb74d";
+    if (Daw.open == 2) {
+        _dwInk = "#ff6b6b";
+    }
+    dawEase((_dwProg - 0.10) / 0.62);
+    _dwK = 0.5 + 0.5 * _dwE;
+    // A burst behind it: a triangle at 1.9x, brightest halfway through the
+    // entrance and gone at both ends -- a flash, not a permanent glow.
+    _dwEx = 4 * _dwProg * (1 - _dwProg);
+    pageAlpha(_dwA + 100 - 52 * _dwEx);
+    dawIcon(_dwX0 + 18 + 9 - 9 * _dwK, _dwY0 + 26, _dwInk, _dwK * 1.9);
+    pageAlpha(_dwA);
+    dawIcon(_dwX0 + 18, _dwY0 + 26, _dwInk, _dwK);
+    // The title, and the body: what happened, then what to do about it.
+    tr("Open DAW Mode?", "打开 DAW 模式？");
+    _dwS = _tr;
+    if (Daw.reason == 4) {
+        tr("Are You Sure You Want To Quit?", "确定要退出吗？");
+        _dwS = _tr;
+    } elif (Daw.reason == 1) {
+        tr("DAW Mode Does Not Support BLACK MIDI", "DAW 模式不支持黑 MIDI");
+        _dwS = _tr;
+    } elif (Daw.reason == 2) {
+        tr("Too Many Notes", "音符过多");
+        _dwS = _tr;
+    } elif (Daw.reason == 3) {
+        tr("Screen Resolution Too Low", "屏幕分辨率过低");
+        _dwS = _tr;
+    }
+    pageText(_dwS, _dwX0 + 44, _dwY0 + 34, "#f2f6fa", 1.15);
+    pageRule("#2b3441", _dwX0 + 1, _dwY0 + 50, _dwX0 + _dwW - 1, _dwY0 + 50, 1);
+
+    if (Daw.reason == 4) {
+        tr("The song stops and the menu comes back.", "歌曲会停下，回到主菜单。");
+        dawLine(_tr, 0, "#9fb2c4", 0.95);
+        tr("The file you loaded is still there.", "已经载入的文件不会丢。");
+        dawLine(_tr, 1, "#6c7d90", 0.95);
+        tr("Press Enter to keep playing.", "按回车可以继续播放。");
+        dawLine(_tr, 2, "#6c7d90", 0.95);
+    } elif (Daw.reason == 1) {
+        tr("Turn BLACK MIDI off in Settings, then try again.", "在设置里关掉黑 MIDI，然后再试一次。");
+        dawLine(_tr, 0, "#9fb2c4", 0.95);
+        tr("A black MIDI has more notes than a window can show.", "黑 MIDI 的音符比一扇窗能放下的多得多。");
+        dawLine(_tr, 1, "#6c7d90", 0.95);
+    } elif (Daw.reason == 2) {
+        tr("This song has", "这首歌有");
+        _dwS = join(_tr, join(" ", Song.notes));
+        tr(" notes.", " 个音符。");
+        dawLine(join(_dwS, _tr), 0, "#9fb2c4", 0.95);
+        tr("DAW mode draws the notes themselves; the limit is", "DAW 模式要逐颗画出音符，上限是");
+        dawLine(_tr, 1, "#9fb2c4", 0.95);
+        tr("20000. The roll and the player still work.", "20000。钢琴卷与播放器仍然可用。");
+        dawLine(_tr, 2, "#6c7d90", 0.95);
+    } elif (Daw.reason == 3) {
+        tr("This stage is", "这个舞台是");
+        dawLine(join(_tr, join(" ", join(Screen.w, join(" x ", Screen.h)))), 0, "#9fb2c4", 0.95);
+        tr("DAW mode needs at least 640 x 480: the page is", "DAW 模式至少要 640 x 480：这一页");
+        dawLine(_tr, 1, "#9fb2c4", 0.95);
+        tr("laid out in stage pixels, and the tracks must fit.", "按舞台像素排布，轨道必须放得下。");
+        dawLine(_tr, 2, "#6c7d90", 0.95);
+    } else {
+        tr("DAW mode needs an extremely fast computer,", "DAW 模式需要一台非常快的电脑，");
+        dawLine(_tr, 0, "#9fb2c4", 0.95);
+        tr("and may not work properly or be stable.", "而且可能跑不稳、跑不对。");
+        dawLine(_tr, 1, "#9fb2c4", 0.95);
+        tr("It is the most expensive screen in this project.", "它是这个项目里最贵的一屏。");
+        dawLine(_tr, 2, "#6c7d90", 0.95);
+    }
+
+    // The buttons, last and one beat later: the selected one the accent, the
+    // other the panel's own raised grey -- the same two colours the settings page
+    // uses for a value control, so the two screens read as one application.
+    _dwBtnY = _dwBtnY + _dwBtnDy;
+    pageAlpha(_dwA + _dwBtnA);
+    _dwS = "OK";
+    if (Daw.open == 1) {
+        // The *selected* button is the accent, not always the right-hand one: the
+        // quit question opens on No, and a panel that highlights Yes while the
+        // return key answers No is a panel that says two things at once.
+        tr("No", "否");
+        dawButton(_dwNoX, _tr, 1 - Daw.sel);
+        tr("Yes", "是");
+        dawButton(_dwYesX, _tr, Daw.sel);
+    } else {
+        dawButton(_dwYesX, "OK", 1);
+    }
+    pageAlpha(0);
+}
+
+// One button, `sel` 1 when it is the one Enter will take.
+private void dawButton(x, label, sel) { // warp
+    _dwFill = "#2a333f";
+    _dwInk = "#dfe7ef";
+    if (sel == 1) {
+        _dwFill = "#4da3ff";
+        _dwInk = "#0d1117";
+    } elif (Daw.hover == sel + 1) {
+        _dwFill = "#39434f";
+        _dwInk = "#f2f6fa";
+    }
+    if (_dwBtnA > 1) {
+        // Still arriving: an *outline*, not a fill. A `pageFill` drawn at a
+        // partial alpha double-paints wherever its round caps overlap its own
+        // bands, and a twenty-eight pixel button has caps big enough for that to
+        // show as two bright circles -- measured on the first version of this
+        // animation. A hairline has no overlap, so the box fades cleanly and the
+        // fill arrives with the last of the entrance.
+        _dwW2 = _dwInk;
+        if (sel != 1) {
+            _dwW2 = "#8fa4b8";
+        }
+        pageRule(_dwW2, x, _dwBtnY, x + _dwBtnW, _dwBtnY, 1);
+        pageRule(_dwW2, x + _dwBtnW, _dwBtnY, x + _dwBtnW, _dwBtnY + _dwBtnH, 1);
+        pageRule(_dwW2, x + _dwBtnW, _dwBtnY + _dwBtnH, x, _dwBtnY + _dwBtnH, 1);
+        pageRule(_dwW2, x, _dwBtnY + _dwBtnH, x, _dwBtnY, 1);
+    } else {
+        pageFill(_dwFill, x, _dwBtnY, x + _dwBtnW, _dwBtnY + _dwBtnH);
+    }
+    pageTextCenter(label, x + _dwBtnW / 2, _dwBtnY + 19, _dwInk, 0.95);
+}
+
+// A warning triangle, 18 wide and 18 tall about its centre, with its bang: five
+// strokes, which is what a control has to cost on a pen layer.
+private void dawIcon(x, cy, ink, k) { // warp
+    // `k` scales the eighteen-pixel triangle about its own centre: the pop is
+    // the same shape at a different size, so it never becomes a different icon.
+    // Written as arithmetic in `k` rather than through a scratch pair on
+    // purpose -- `_dwW`/`_dwH` are the *panel's* width and height, and a glyph
+    // that quietly changed them would draw the rest of the dialog nine pixels
+    // wide.
+    pageRule(ink, x + 9 - 9 * k, cy + 9 * k, x + 9, cy - 9 * k, 1.5);
+    pageRule(ink, x + 9, cy - 9 * k, x + 9 + 9 * k, cy + 9 * k, 1.5);
+    pageRule(ink, x + 9 + 9 * k, cy + 9 * k, x + 9 - 9 * k, cy + 9 * k, 1.5);
+    pageRule(ink, x + 9, cy - 3 * k, x + 9, cy + 3 * k, 1.5);
+    pageRule(ink, x + 9, cy + 6 * k, x + 9, cy + 6.1 * k, 1.5);   // the dot
+}
+
+// Where the pointer is, in design pixels -- the same mapping the settings page
+// uses (`settingsPointer`), because a page and a dialog are one coordinate
+// system. And which button it is over, into `Daw.hover`: 1 the left, 2 the
+// right, 0 neither.
+private void dawPointer() { // warp
+    pageLayout();
+    dawBox();
+    _dwX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    _dwY = (Screen.h / 2 - Sensing.mouseY) / Pte.k;
+    _dwHover = 0;
+    if (_dwY >= _dwBtnY && _dwY <= _dwBtnY + _dwBtnH) {
+        if (_dwX >= _dwYesX && _dwX <= _dwYesX + _dwBtnW) {
+            _dwHover = 2;
+        } elif (Daw.open == 1 && _dwX >= _dwNoX && _dwX <= _dwNoX + _dwBtnW) {
+            _dwHover = 1;
+        }
+    }
+    if (_dwHover != Daw.hover) {
+        Daw.hover = _dwHover;
+        Set.dirty = 1;
+        Piano.drawn = -1;
+    }
+}
+
+// The dialog's keys, edge-detected on the page's own latch: one press is one
+// action, and a held arrow does not run the selection back and forth.
+private void dawPoll() { // warp
+    dawAnimStep();
+    if (Daw.anim < 1 || Daw.bye > 0) {
+        // The panel is still on its way in, or on its way out. A button that
+        // moved after the press is a button the pointer did not aim at, so the
+        // question takes no answer until it has landed.
+        return;
+    }
+    dawPointer();
+    // The pointer's own click, on its edge: a held button must not answer twice,
+    // and the dialog's Yes must not read as "clicked" every frame it is open.
+    _dwDown = 0;
+    if (Sensing.mouseDown()) {
+        _dwDown = 1;
+    }
+    if (_dwDown == 1 && Daw.down == 0) {
+        Daw.down = 1;
+        dawClick();
+        return;
+    }
+    Daw.down = _dwDown;
+    _dwK = "";
+    if (Sensing.keyPressed("left arrow")) {
+        _dwK = "l";
+    } elif (Sensing.keyPressed("right arrow")) {
+        _dwK = "r";
+    } elif (Sensing.keyPressed("tab")) {
+        _dwK = "r";                // one key either way, the way a dialog reads
+    } elif (Sensing.keyPressed("enter")) {
+        _dwK = "e";
+    } elif (Sensing.keyPressed("space")) {
+        _dwK = "e";
+    } elif (Sensing.keyPressed("escape")) {
+        _dwK = "c";
+    }
+    if (_dwK == Set.held) {
+        return;
+    }
+    Set.held = _dwK;
+    if (_dwK == "") {
+        return;
+    }
+    if (_dwK == "l" || _dwK == "r") {
+        // A refusal has one button: the arrows do nothing there rather than
+        // moving a selection that cannot exist.
+        if (Daw.open == 1) {
+            Daw.sel = 1 - Daw.sel;
+            Set.dirty = 1;
+            Piano.drawn = -1;
+        }
+        return;
+    }
+    if (_dwK == "c") {
+        dawAnswer(1);
+        return;
+    }
+    // A refusal's only button is OK, and OK *closes*: Enter on a refusal must
+    // not enter the mode it just refused. Only the warning's Yes opens it.
+    if (Daw.open == 2) {
+        dawAnswer(1);
+    } elif (Daw.sel == 1) {
+        dawAnswer(2);
+    } else {
+        dawAnswer(1);
+    }
+}
+
+// The pointer's click, from the same frame the hover was measured in.
+private void dawClick() { // warp
+    dawPointer();
+    if (Daw.hover == 2) {
+        dawAnswer(2);
+    } elif (Daw.hover == 1) {
+        dawAnswer(1);
+    }
+}
+
+private void dawCancel() { // warp
+    Daw.open = 0;
+    Daw.hover = 0;
+    Daw.sel = 1;
+    Set.dirty = 1;
+    Piano.drawn = -1;
+}
+
+// Yes, or OK on a refusal. Only the warning's Yes reaches here.
+private void dawEnter() { // warp
+    Daw.open = 0;
+    Daw.sel = 1;
+    // A panel left open, or a tip left showing, from the last time in -- both
+    // are the pointer's leftovers and neither belongs to a fresh screen. The
+    // event list is the exception: it is a preference, and it stays as it was.
+    Daw.help = 0;
+    Daw.tip = 0;
+    Daw.rail = 0;
+    // The tracks are the song's channels, and they are counted once here rather
+    // than every frame: see `dawPrepare`.
+    dawPrepare();
+    // No frame throttle. The first version ran the DAW at ten frames a second
+    // on the theory that a whole screen of chrome is expensive; measured, a DAW
+    // frame is about two hundred strokes and the roll's is twenty thousand, so
+    // the cap bought nothing and made every key and hover look stuck.
+    Daw.on = 1;
+    Set.view = 2;
+    Set.open = 0;
+    Set.debug = 0;
+    Piano.fullClear = 1;
+    Piano.hudDirty = 1;
+    Piano.drawn = -1;
+    Set.dirty = 1;
+}
+
+// ... and back out, to the 3D roll. The frame rate is the roll's again: a whole
+// screen of chrome at ten frames a second is a slideshow, but a piano at ten is
+// broken.
+private void dawLeave() { // warp
+    Daw.on = 0;
+    Daw.open = 0;
+    Daw.help = 0;
+    Daw.tip = 0;
+    Daw.rail = 0;
+    Set.view = 0;
+    Piano.fullClear = 1;
+    Piano.hudDirty = 1;
+    Piano.drawn = -1;
+    Set.dirty = 1;
+}
+
+// ---- the rail -----------------------------------------------------------------
+//
+// The left edge is a column of buttons, because a mode with no visible way out is
+// a trap: the keyboard has `S`, `V` and `L`, and a reader with a mouse should not
+// have to find a page that documents them. Each button is a shape rather than a
+// letter -- a triangle, a square, a list, three sliders, a cube, a question mark
+// -- and hovering one shows its name under the pointer, which is what makes a
+// 22-pixel glyph usable.
+//
+// The rail is *drawn*, not a sprite: it is part of the same layer as the
+// arrangement, and one more sprite would be one more thing to keep in step with
+// the stage size.
+private void dawRail() { // warp
+    _dwI = 1;
+    while (_dwI <= Daw.railN) {
+        dawRailY(_dwI);
+        _dwY = _dwT;
+        // The button's own edge: a press, a hover, or nothing.
+        if (Daw.rail == _dwI) {
+            pageFill("#223041", 5, _dwY - 11, Daw.railW - 5, _dwY + 11);
+        }
+        _dwInk = "#7d8fa3";
+        if (Daw.rail == _dwI) {
+            _dwInk = "#dce8f4";
+        }
+        dawRailGlyph(_dwI, 17, _dwY, _dwInk);
+        _dwI += 1;
+    }
+}
+
+// A button's centre, into `_dwT`: the rail is a fixed pitch, so the hit test and
+// the drawing both take it from here. It does not write `_dwY`, which is the
+// *pointer* for half the callers -- a shared scratch variable means a callee
+// that writes one of the caller's inputs silently answers its own question.
+private void dawRailY(i) { // warp
+    _dwT = _dwBar + 22 + (i - 1) * 30;
+}
+
+// One glyph. `x` is its centre, `cy` its middle.
+private void dawRailGlyph(i, x, cy, ink) { // warp
+    if (i == 1) {
+        // Play, or pause when the clock is held.
+        if (Tick.paused == 1) {
+            pageRule(ink, x - 4, cy - 6, x - 4, cy + 6, 4);
+            pageRule(ink, x + 2, cy - 6, x + 2, cy + 6, 4);
+        } else {
+            // A staircase triangle, three columns tall to short: a stroked
+            // shape, because a filled one would be a `pageFill` of nine pixels
+            // and that is a line, not a triangle.
+            pageRule(ink, x - 5, cy - 6, x - 5, cy + 6, 4);
+            pageRule(ink, x - 1, cy - 4, x - 1, cy + 4, 4);
+            pageRule(ink, x + 3, cy - 2, x + 3, cy + 2, 4);
+        }
+    } elif (i == 2) {
+        // Panic: a square with a line through it, the one symbol every player
+        // uses for "stop every sound now".
+        pageRule(ink, x - 5, cy - 5, x + 5, cy - 5, 1.3);
+        pageRule(ink, x + 5, cy - 5, x + 5, cy + 5, 1.3);
+        pageRule(ink, x + 5, cy + 5, x - 5, cy + 5, 1.3);
+        pageRule(ink, x - 5, cy + 5, x - 5, cy - 5, 1.3);
+        pageRule(ink, x - 4, cy + 4, x + 4, cy - 4, 1.3);
+    } elif (i == 3) {
+        // The event list: rows of a table.
+        pageRule(ink, x - 5, cy - 5, x + 5, cy - 5, 1.3);
+        pageRule(ink, x - 5, cy, x + 5, cy, 1.3);
+        pageRule(ink, x - 5, cy + 5, x + 5, cy + 5, 1.3);
+        pageFill(ink, x - 5, cy - 7, x - 3, cy - 3);
+        pageFill(ink, x - 5, cy - 2, x - 3, cy + 2);
+        pageFill(ink, x - 5, cy + 3, x - 3, cy + 7);
+    } elif (i == 4) {
+        // Three sliders: the settings page, in miniature.
+        pageRule(ink, x - 5, cy - 5, x + 5, cy - 5, 1.2);
+        pageRule(ink, x - 5, cy, x + 5, cy, 1.2);
+        pageRule(ink, x - 5, cy + 5, x + 5, cy + 5, 1.2);
+        pageFill(ink, x + 1, cy - 7, x + 3, cy - 3);
+        pageFill(ink, x - 3, cy - 2, x - 1, cy + 2);
+        pageFill(ink, x + 2, cy + 3, x + 4, cy + 7);
+    } else {
+        // Help: a question mark, which the face does carry.
+        pageTextCenter("?", x, cy + 4, ink, 1.1);
+    }
+}
+
+// What a button is called, into `_dwS`.
+private void dawRailName(i) { // warp
+    _dwS = "Play or hold";
+    if (i == 2) {
+        _dwS = "Panic -- all sound off";
+    } elif (i == 3) {
+        _dwS = "Event list (L)";
+    } elif (i == 4) {
+        _dwS = "Settings (S)";
+    } else {
+        _dwS = "Keys: V S L M Q Space";
+    }
+}
+
+// Which button is under the pointer, into `Daw.rail` (0 none), and the tip.
+private void dawRailHit() { // warp
+    pageLayout();
+    _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    _dwPY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+    _dwHover = 0;
+    if (_dwPX >= 0 && _dwPX <= Daw.railW && _dwPY >= _dwBar) {
+        _dwI = 1;
+        while (_dwI <= Daw.railN) {
+            dawRailY(_dwI);
+            if (_dwPY >= _dwT - 11 && _dwPY <= _dwT + 11) {
+                _dwHover = _dwI;
+            }
+            _dwI += 1;
+        }
+    }
+    if (_dwHover != Daw.rail) {
+        Daw.rail = _dwHover;
+        Daw.tip = _dwHover;
+        Daw.tipAt = Sensing.timer();
+        Piano.drawn = -1;
+    }
+}
+
+// A press on the rail. The action is the same one the key does, so the two can
+// never drift apart.
+private void dawRailClick() { // warp
+    if (Daw.rail == 1) {
+        dawPause();
+    } elif (Daw.rail == 2) {
+        Control.broadcast("panic");
+    } elif (Daw.rail == 3) {
+        Daw.events = 1 - Daw.events;
+    } elif (Daw.rail == 4) {
+        settingsOpen();
+    } else {
+        Daw.help = 1;
+        Daw.anim = 0;
+        Daw.steps = 0;
+        Daw.animAt = Sensing.timer();
+    }
+    Set.dirty = 1;
+    Piano.drawn = -1;
+}
+
+// Hold or release the clock. The same two facts the Space key writes: `paused`
+// is the flag, and the voices are told separately because a voice is parked in a
+// wait for its own length and knows nothing about the clock.
+private void dawPause() { // warp
+    if (Tick.paused == 1) {
+        Tick.paused = 0;
+    } else {
+        Tick.paused = 1;
+        Control.broadcast("playerStop");
+    }
+    Piano.hudDirty = 1;
+    Piano.drawn = -1;
+}
+
+// The tip: the button's name, in a box beside it, after a moment of hover. A tip
+// that appears on the first frame of a hover is a tip that flashes at a reader
+// moving the pointer across the rail to somewhere else.
+private void dawTip() { // warp
+    if (Daw.tip < 1 || Daw.rail != Daw.tip) {
+        return;
+    }
+    if (Sensing.timer() - Daw.tipAt < 0.35) {
+        return;
+    }
+    dawRailName(Daw.tip);
+    pteWidth(_dwS, 0.8 * Pte.pz);
+    _dwX0 = Daw.railW + 6;
+    _dwX1 = _dwX0 + Pte.w + 14;
+    dawRailY(Daw.tip);
+    _dwY0 = _dwT - 11;
+    if (_dwX1 > Pte.wide - 8) {
+        _dwX1 = Pte.wide - 8;
+    }
+    pageFill("#0d1319", _dwX0, _dwY0, _dwX1, _dwY0 + 22);
+    pageRule("#2b3a4a", _dwX0, _dwY0, _dwX1, _dwY0, 1);
+    pageText(_dwS, _dwX0 + 7, _dwY0 + 16, "#cfdcea", 0.8);
+}
+
+// ---- the event list -----------------------------------------------------------
+//
+// The right-hand panel, laid out like an event list in an arrange window: the
+// tabs a list can be cut by, the filters that decide which rows are in it, and a
+// table of the notes from the playhead on. Read-only -- the tabs and the filter
+// are a picture of the shape, and pressing one says so.
+//
+// It is a *list of what is coming*, not of the whole file: fifteen thousand rows
+// is a scroll, not a panel, and what a reader wants at this size is "what
+// happens next".
+//
+// Hidden until asked for. A read-only player is mostly a picture; a table that is
+// always there takes a third of the stage away from it.
+//
+// Columns, in the panel's own pixels at its nominal width of 300, scaled by
+// `_dwEvS` for a stage that gives it more room: L, M, Position, Status, Ch, Num,
+// Val, Length. Both the header and the rows read them, so a column can never
+// move out from under its own name.
+private void dawEventList() { // warp
+    if (Daw.evOn < 12) {
+        return;
+    }
+    _dwX0 = Pte.wide - Daw.evOn;
+    _dwEvS = Daw.evOn / 300;
+    pageFill("#0e141b", _dwX0, _dwBar, Pte.wide, Screen.h);
+    pageRule("#232a33", _dwX0, _dwBar, _dwX0, Screen.h, 1);
+    dawEvTabs();
+    dawEvFilters();
+    dawEvHead();
+    dawEvPick();
+    if (Song.notes < 1) {
+        return;
+    }
+    // One channel, not sixteen. A list that mixes channels is a list nobody can
+    // read: every row says which part it belongs to and none of them are in
+    // order, because two parts interleave. The channel is chosen with `,` and
+    // `.` and the header says which one -- and it is the channel the *tracks*
+    // call `Ch n`, so the two panels use one name for one part.
+    dawEvChAny();
+    dawSeek();
+    _dwI = Daw.seek;
+    _dwGuard = Daw.seek;
+    // From the playhead on, and around to the top of the song if the part has
+    // nothing left to play: a table with the rest of the song in it is worth more
+    // than an empty column that says "nothing after here".
+    _dwRow = 0;
+    _dwCur = 0;
+    _dwCurI = 0;
+    while (_dwGuard <= Song.notes && _dwRow < 1) {
+        dawNoteChan(_dwGuard);
+        if (_dwC == Daw.evCh) {
+            _dwI = _dwGuard;
+            _dwRow = 1;
+        }
+        _dwGuard += 1;
+    }
+    if (_dwRow != 1) {
+        _dwI = 1;
+        _dwGuard = 1;
+        while (_dwGuard <= Song.notes && _dwRow < 1) {
+            dawNoteChan(_dwGuard);
+            if (_dwC == Daw.evCh) {
+                _dwI = _dwGuard;
+                _dwRow = 1;
+            }
+            _dwGuard += 1;
+        }
+    }
+    _dwRow = 0;
+    _dwGuard = 0;
+    while (_dwI <= Song.notes && _dwRow < 40 && _dwGuard < 900) {
+        _dwGuard += 1;
+        dawNoteChan(_dwI);
+        if (_dwC == Daw.evCh) {
+            _dwY = _dwBar + 82 + _dwRow * 13;
+            if (_dwY > Screen.h - 22) {
+                _dwI = Song.notes + 1;
+            } else {
+                // The note the transport is inside: the cursor falls into its
+                // row and stays there until the next one starts.
+                if (Note.tick.get(_dwI) <= Tick.tick && Note.tick.get(_dwI) + Note.len.get(_dwI) > Tick.tick) {
+                    _dwCur = _dwRow + 1;
+                    _dwCurI = _dwI;
+                }
+                dawEventRow(_dwI);
+                _dwRow += 1;
+            }
+        }
+        _dwI += 1;
+    }
+    dawEvCursor();
+}
+
+// The channel the panel shows, as `Ch` numbers the tracks use, 1..16. `Daw.evCh`
+// is 0 until one is chosen, and then it is the first channel that has notes -- a
+// table of the right part is better than an empty column on the first open.
+private void dawEvChAny() { // warp
+    if (Daw.evCh < 1) {
+        Daw.evCh = 1;
+        _dwI = 1;
+        while (_dwI <= Song.notes) {
+            dawNoteChan(_dwI);
+            Daw.evCh = _dwC;
+            _dwI = Song.notes + 1;
+        }
+    }
+}
+
+// The list's own cursor: a line across the row of the note that is sounding.
+//
+// It falls from above the cell into it over the first fifth of the note and then
+// parks under it -- a cursor that merely appeared would be a highlight, and what
+// this is meant to say is "the transport is *here*, and going down". When the
+// next note starts at the same tick the line is already at the next row, so a
+// chord reads as one line across all of it rather than a line per note.
+private void dawEvCursor() { // warp
+    if (_dwCur < 1) {
+        return;
+    }
+    _dwV = Note.len.get(_dwCurI);
+    if (_dwV < 1) {
+        _dwV = 1;
+    }
+    _dwA = (Tick.tick - Note.tick.get(_dwCurI)) / _dwV;
+    if (_dwA < 0) {
+        _dwA = 0;
+    }
+    if (_dwA > 1) {
+        _dwA = 1;
+    }
+    _dwA = _dwA / 0.2;
+    if (_dwA > 1) {
+        _dwA = 1;
+    }
+    // From four pixels above the row's baseline to three below it.
+    _dwPY = _dwBar + 82 + (_dwCur - 1) * 13 - 4 + 7 * _dwA;
+    pageRule("#4da3ff", _dwX0 + 4, _dwPY, Pte.wide - 8, _dwPY, 1);
+    dawDot(_dwX0 + 4, _dwPY, "#4da3ff", 3);
+}
+
+// The event list's channel, one step and wrapping at both ends.
+private void dawChStep(dir) { // warp
+    Daw.evCh += dir;
+    if (Daw.evCh < 1) {
+        Daw.evCh = 16;
+    }
+    if (Daw.evCh > 16) {
+        Daw.evCh = 1;
+    }
+}
+
+// Which channel, and how many rows the table has for it: the chip the tabs row
+// ends with, and the two keys that change it.
+private void dawEvPick() { // warp
+    // Which part the table is showing, at the right-hand end of the filter row:
+    // the tabs above are the widest thing in the panel and a fourth label beside
+    // them pushed into the last tab.
+    dawEvChAny();
+    tr("Ch", "通道");
+    _dwS = join(_tr, join(" ", Daw.evCh));
+    pageTextRight(_dwS, Pte.wide - 8, _dwBar + 46, "#9fb2c4", 0.62);
+}
+
+// A column's x, from its position at the nominal width.
+private void dawEvX(px) { // warp
+    _dwT = _dwX0 + 6 + px * _dwEvS;
+}
+
+// The tabs a list can be cut by. Only Event is live: the others are a picture of
+// what the panel becomes once a marker or a tempo can be read out of the file.
+//
+// Placed by the *measured* width of the one before, not at a table of x values:
+// the same four words are twice as wide in Chinese, and a fixed table laid them
+// on top of each other the first time the interface was translated.
+private void dawEvTabs() { // warp
+    _dwT = _dwX0 + 6;
+    tr("Event", "事件");
+    dawEvTab(_tr, 0);
+    tr("Marker", "标记");
+    dawEvTab(_tr, 1);
+    tr("Tempo", "速度");
+    dawEvTab(_tr, 1);
+    tr("Signature", "拍号");
+    dawEvTab(_tr, 1);
+    pageRule("#232a33", _dwX0 + 6, _dwBar + 26, Pte.wide - 6, _dwBar + 26, 1);
+}
+
+private void dawEvTab(s, dim) { // warp
+    pteWidth(s, 0.56 * Pte.pz);
+    if (dim == 0) {
+        pageText(s, _dwT, _dwBar + 18, "#e6eef7", 0.56);
+        pageRule("#4da3ff", _dwT - 2, _dwBar + 25, _dwT + Pte.w + 2, _dwBar + 25, 2);
+    } else {
+        pageText(s, _dwT, _dwBar + 18, "#5f7186", 0.56);
+    }
+    _dwT += Pte.w + 9;
+}
+
+// The filters: which kinds of event the table includes. Notes is the one that is
+// on, and the only one that is: the player lists what it plays. Abbreviated
+// because the panel is a third of a stage, not a monitor.
+private void dawEvFilters() { // warp
+    _dwT = _dwX0 + 8;
+    tr("Notes", "音符");
+    dawEvChip(_tr, 1);
+    tr("Prog", "音色");
+    dawEvChip(_tr, 0);
+    tr("Ctrl", "控制");
+    dawEvChip(_tr, 0);
+}
+
+private void dawEvChip(s, on) { // warp
+    pteWidth(s, 0.52 * Pte.pz);
+    if (on == 1) {
+        pageFill("#1d4a72", _dwT, _dwBar + 33, _dwT + Pte.w + 8, _dwBar + 49);
+        pageText(s, _dwT + 4, _dwBar + 46, "#dceaf8", 0.52);
+    } else {
+        pageFill("#161e27", _dwT, _dwBar + 33, _dwT + Pte.w + 8, _dwBar + 49);
+        pageText(s, _dwT + 4, _dwBar + 46, "#7c8fa2", 0.52);
+    }
+    _dwT += Pte.w + 10;
+}
+
+// The table's own header, in the columns the rows use.
+private void dawEvHead() { // warp
+    dawEvX(0);
+    pageText("L", _dwT, _dwBar + 64, "#66788c", 0.52);
+    dawEvX(20);
+    pageText("M", _dwT, _dwBar + 64, "#66788c", 0.52);
+    dawEvX(38);
+    pageText("Position", _dwT, _dwBar + 64, "#66788c", 0.52);
+    dawEvX(86);
+    pageText("Status", _dwT, _dwBar + 64, "#66788c", 0.52);
+    dawEvX(118);
+    pageText("Ch", _dwT, _dwBar + 64, "#66788c", 0.52);
+    dawEvX(138);
+    pageText("Num", _dwT, _dwBar + 64, "#66788c", 0.52);
+    dawEvX(164);
+    pageText("Val", _dwT, _dwBar + 64, "#66788c", 0.52);
+    dawEvX(190);
+    pageText("Length/Info", _dwT, _dwBar + 64, "#66788c", 0.52);
+    pageRule("#232a33", _dwX0 + 6, _dwBar + 70, Pte.wide - 6, _dwBar + 70, 1);
+}
+
+// One row of the list: lane, mute, position, status, channel, key, velocity,
+// length -- the eight columns, in the order a sequencer writes them.
+private void dawEventRow(i) { // warp
+    dawNoteChan(i);
+    dawBarOf(Note.tick.get(i) + 0);
+    dawEvX(0);
+    pageText(1, _dwT, _dwY, "#8fa4b8", 0.58);
+    dawEvX(20);
+    pageText("-", _dwT, _dwY, "#4a5867", 0.58);
+    dawEvX(38);
+    pageText(_dwT2, _dwT, _dwY, "#c6d6e6", 0.58);
+    // The status is a glyph rather than a word: a column of "Note" is a column of
+    // the same four letters, and a note head says it in three strokes.
+    dawEvX(88);
+    dawDot(_dwT + 2, _dwY - 1.5, "#7ee0a1", 3);
+    pageRule("#7ee0a1", _dwT + 3.4, _dwY - 2, _dwT + 3.4, _dwY - 8, 1.2);
+    dawEvX(118);
+    pageText(_dwC, _dwT, _dwY, "#9db2c6", 0.58);
+    dawEvX(138);
+    pageText(Note.key.get(i) + 0, _dwT, _dwY, "#9db2c6", 0.58);
+    dawEvX(164);
+    _dwV = 0;
+    if (Note.vel.length() >= i) {
+        _dwV = Note.vel.get(i) + 0;
+    }
+    pageText(_dwV, _dwT, _dwY, "#8fa4b8", 0.58);
+    dawEvX(190);
+    pageText(Operators.round(Note.len.get(i) / 64 * 100) / 100, _dwT, _dwY, "#8fa4b8", 0.58);
+}
+
+// A tick as `bar beat div tick` into `_dwT2` -- `_dwT` is the column's x here.
+private void dawBarOf(t) { // warp
+    _dwQ = Operators.round(t) % 64;
+    _dwT2 = join(Operators.math("floor", Operators.round(t) / 64) + 1, " ");
+    _dwT2 = join(_dwT2, join(Operators.math("floor", _dwQ / 16) + 1, " "));
+    _dwT2 = join(_dwT2, join(Operators.math("floor", _dwQ % 16 / 4) + 1, " "));
+    _dwT2 = join(_dwT2, (_dwQ % 4) * 60);
+}
+
+// The first note row that is still sounding, into `Daw.seek` -- a binary search
+// on `Note.tick`, which is in start order.
+private void dawSeek() { // warp
+    _dwHi = Song.notes;
+    _dwLo = 1;
+    while (_dwLo < _dwHi) {
+        _dwMid = Operators.math("floor", (_dwLo + _dwHi) / 2);
+        if (Note.tick.get(_dwMid) + Note.len.get(_dwMid) < Tick.tick) {
+            _dwLo = _dwMid + 1;
+        } else {
+            _dwHi = _dwMid;
+        }
+    }
+    Daw.seek = _dwLo;
+}
+
+// A dot: `pageFill` on a 2 x 2 box draws a *zero-length* line (down and up at
+// the same point), which the pen renders as nothing at all -- so a mark needs a
+// stamp, not a box. `Pen.penDown` at a point is exactly that.
+private void dawDot(x, y, ink, size) { // warp
+    penInk(ink);
+    Pen.setPenSize(size * Pte.k);
+    pageSpot(x, y);
+    Pen.penDown();
+    Pen.penUp();
+}
+
+// A filled rectangle with square corners, as a stack of horizontal strokes.
+//
+// `pageFill` cannot do this: it draws sixteen-pixel bands whose ends are caps,
+// and a stroke's cap is a semicircle -- so a 22-pixel row highlight comes out as
+// a pill, bulging eleven pixels into the rail on one side and into the
+// arrangement on the other. A `pageRule` has the same caps. Thin strokes have
+// caps a pixel wide, so stacking them *is* a rectangle: twelve rules for a row,
+// against the forty-odd stamps a `pageFill` spends on the same box.
+private void dawRect(ink, x0, y0, x1, y1) { // warp
+    if (x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    penInk(ink);
+    // 2.4 for a 2-pixel step: the pen's cap is round, so a stroke of exactly the
+    // step leaves a half-pixel seam at every row and a filled box comes out
+    // ruled. The overlap is invisible; the seam was not.
+    Pen.setPenSize(2.4 * Pte.k);
+    // Every stroke runs the whole width and the *rows* step: a pen point that
+    // stepped down the middle would draw a line, which is what the first
+    // version of this block did.
+    _dwT0 = y0 + 1;
+    _dwGuard = 0;
+    while (_dwT0 < y1 && _dwGuard < 200) {
+        _dwGuard += 1;
+        pageSpot(x0 + 1, _dwT0);
+        Pen.penDown();
+        pageSpot(x1 - 1, _dwT0);
+        Pen.penUp();
+        _dwT0 = _dwT0 + 2;
+    }
+}
+
+// ---- what the clip is filled with -------------------------------------------
+//
+// The notes of the window, not a sketch of the song: zooming in has to show the
+// notes that are actually there, or the widest setting is a picture of a picture.
+//
+// Two binary searches find the window in `Note.tick` (which is in start order),
+// and then the walk *steps by a stride* -- so the cost is the number of marks
+// drawn, not the number of notes skipped. A song of fifteen thousand notes and a
+// window of forty both cost the same: at most `mkMax` steps.
+private void dawMarks() { // warp
+    if (Daw.mkAt == Daw.viewAt && Daw.mkSpan == Daw.viewSpan && Daw.mkNote == Song.notes) {
+        return;
+    }
+    Daw.mkAt = Daw.viewAt;
+    Daw.mkSpan = Daw.viewSpan;
+    Daw.mkNote = Song.notes;
+    Daw.mkN = 0;
+    Daw.mT = [];
+    Daw.mL = [];
+    Daw.mK = [];
+    Daw.mC = [];
+    if (Song.notes < 1) {
+        return;
+    }
+    _dwV0 = Daw.viewAt;
+    _dwV1 = Daw.viewAt + Daw.viewSpan;
+    // The first note at or after the window's left edge.
+    _dwLo = 1;
+    _dwHi = Song.notes;
+    while (_dwLo < _dwHi) {
+        _dwMid = Operators.math("floor", (_dwLo + _dwHi) / 2);
+        if (Note.tick.get(_dwMid) + 0 < _dwV0) {
+            _dwLo = _dwMid + 1;
+        } else {
+            _dwHi = _dwMid;
+        }
+    }
+    _dwGuard = _dwLo;
+    // ... and the first one past its right edge.
+    _dwLo = _dwGuard;
+    _dwHi = Song.notes;
+    while (_dwLo < _dwHi) {
+        _dwMid = Operators.math("floor", (_dwLo + _dwHi) / 2);
+        if (Note.tick.get(_dwMid) + 0 <= _dwV1) {
+            _dwLo = _dwMid + 1;
+        } else {
+            _dwHi = _dwMid;
+        }
+    }
+    // `_dwGuard` is where the window starts, and the stride is the *song's*, not
+    // the window's: `mkMax` notes out of `Song.notes`, whatever is on screen.
+    // Taking it from the window was the first version and it shimmered -- every
+    // pan changed which notes the stride landed on, so the picture boiled while
+    // the pointer dragged. Fixed for the song, a note is either in the picture or
+    // not, edge to edge.
+    if (Daw.mkFor != Song.notes) {
+        Daw.mkFor = Song.notes;
+        Daw.mkStep = Operators.math("ceiling", Song.notes / Daw.mkMax);
+        if (Daw.mkStep < 1) {
+            Daw.mkStep = 1;
+        }
+    }
+    _dwStep = Daw.mkStep;
+    // Aligned to the stride, so the same notes are kept wherever the window is.
+    _dwI = _dwGuard + (Daw.mkStep - _dwGuard % Daw.mkStep) % Daw.mkStep;
+    while (_dwI < _dwLo && Daw.mkN < Daw.mkMax) {
+        dawNoteChan(_dwI);
+        if (Daw.rowOf.length() >= _dwC && Daw.rowOf.get(_dwC) > 0) {
+            Daw.mkN += 1;
+            Daw.mT.add(Note.tick.get(_dwI) + 0);
+            Daw.mL.add(Note.len.get(_dwI) + 0);
+            Daw.mK.add(Note.key.get(_dwI) + 0);
+            Daw.mC.add(_dwC);
+        }
+        _dwI += _dwStep;
+    }
+}
+
+// The marks, drawn once for the whole pane. One pass over the marks and one
+// lookup per mark -- not one pass over the note table per track, which is what
+// sixteen clips drawn separately would cost.
+private void dawDrawMarks() { // warp
+    // One bar per note: from its tick to its tick plus its length, at its
+    // pitch. A dot said *where* a note starts and nothing else, and the two
+    // things an arrange window is read for are where a line is and how long it
+    // is -- so the note is a bar, and the bar is the note.
+    //
+    // Every coordinate here is fractional: `pageSpot` hands the pen a float and
+    // a Scratch sprite sits at a float position, so a note shorter than a pixel
+    // still starts where it starts, and a window of 1,100 ticks across 700
+    // pixels is not quantised to whole ticks.
+    _dwPrevC = 0;
+    _dwI = 1;
+    while (_dwI <= Daw.mkN) {
+        _dwC = Daw.mC.get(_dwI);
+        _dwRow = Daw.rowOf.get(_dwC);
+        if (_dwRow >= Daw.rowAt && _dwRow < Daw.rowAt + Daw.fit) {
+            dawLaneX(Daw.mT.get(_dwI));
+            _dwMX = _dwT;
+            dawLaneX(Daw.mT.get(_dwI) + Daw.mL.get(_dwI));
+            _dwMX2 = _dwT;
+            if (_dwMX2 - _dwMX < 1.4) {
+                // A note shorter than the pen is still a note: it gets a mark
+                // the size of one, so a staccato line reads as a line of dots
+                // rather than as nothing at all.
+                _dwMX2 = _dwMX + 1.4;
+            }
+            if (_dwMX < Daw.laneR && _dwMX2 > _dwSide + 8) {
+                if (_dwMX < _dwSide + 8) {
+                    _dwMX = _dwSide + 8;
+                }
+                if (_dwMX2 > Daw.laneR) {
+                    _dwMX2 = Daw.laneR;
+                }
+                dawRowY(_dwRow);
+                _dwK0 = Daw.rowK0.get(_dwC);
+                _dwK1 = Daw.rowK1.get(_dwC);
+                if (_dwK1 <= _dwK0) {
+                    _dwK1 = _dwK0 + 1;
+                }
+                // Inside the row's own band, half a bar's height in from each
+                // edge: a bar that ran over the row's rule would read as a
+                // track boundary rather than as a pitch.
+                // The pitch band inside a row: everything but the clip's top rule
+                // and its bottom edge, but never less than four pixels -- at
+                // `zy` 1 a row is sixteen high, and a band that collapsed would
+                // stack every note of a part on one line.
+                _dwH2 = Daw.rowH - 14;
+                if (_dwH2 < 4) {
+                    _dwH2 = 4;
+                }
+                _dwMY = _dwY + 6 + _dwH2 - (Daw.mK.get(_dwI) - _dwK0) * _dwH2 / (_dwK1 - _dwK0);
+                if (_dwC != _dwPrevC) {
+                    // The pen's colour is a block call; a run of notes on one
+                    // channel is one set, not one per note.
+                    dawHue(_dwC);
+                    _dwPrevC = _dwC;
+                }
+                // A bar, not a blob: thin enough that two notes a semitone
+                // apart stay two lines, thick enough to see at a glance.
+                // A bar, not a blob -- and no thicker for a taller track: the
+                // vertical zoom is there to *spread* the notes of a part, not to
+                // fatten them, so a three-pixel bar is the ceiling at any height.
+                _dwH = Daw.rowH / 16;
+                if (_dwH < 1.6) {
+                    _dwH = 1.6;
+                }
+                if (_dwH > 3) {
+                    _dwH = 3;
+                }
+                pageRule(_dwInk, _dwMX, _dwMY, _dwMX2, _dwMY, _dwH);
+            }
+        }
+        _dwI += 1;
+    }
+}
+
+// The bar ruler, across the top of the pane: a line per bar and a number every
+// `step` bars, so a zoomed-in window still says which bars it is showing. The
+// step grows as the bars crowd, which is what keeps the numbers readable instead
+// of stacking them into a smear.
+private void dawRuler() { // warp
+    _dwBars = Daw.viewSpan / 64;
+    _dwStep = 1;
+    while (_dwBars / _dwStep > 8) {
+        _dwStep *= 2;
+    }
+    _dwB = Operators.math("floor", Daw.viewAt / 64);
+    _dwGuard = 0;
+    while (_dwGuard < 260) {
+        _dwGuard += 1;
+        dawLaneX(_dwB * 64);
+        if (_dwT > Daw.laneR) {
+            _dwGuard = 9999;
+        } else {
+            if (_dwT >= _dwSide + 8) {
+                if (_dwB % _dwStep == 0) {
+                    pageRule("#202a35", _dwT, _dwBar + 24, _dwT, Screen.h - 20, 1);
+                    pageText(_dwB + 1, _dwT + 2, _dwBar + 19, "#5f7186", 0.6);
+                } else {
+                    pageRule("#161e26", _dwT, _dwBar + 24, _dwT, Screen.h - 20, 1);
+                }
+            }
+            _dwB += 1;
+        }
+    }
+    dawRulerHead();
+}
+
+// The playhead's own mark on the ruler: a small filled flag pointing at the bar
+// the transport is in.
+//
+// It used to be a bubble with the position in it, and the bubble sat on the
+// "Arrangement" caption whenever a song had just started -- and it printed the
+// same four numbers the transport prints two rows above it. A flag costs ten
+// strokes and cannot collide with anything.
+private void dawRulerHead() { // warp
+    dawLaneX(Tick.tick);
+    if (_dwT < _dwSide + 4 || _dwT > Daw.laneR) {
+        return;
+    }
+    // Under the numbers and pointing down at the lane, not over them: the ruler's
+    // own row is where the bar numbers and the section's caption live, and a
+    // marker painted across either of them is worse than no marker.
+    _dwM = 0;
+    while (_dwM < 5) {
+        pageRule("#e8eef5", _dwT - 4 + _dwM, _dwBar + 24 + _dwM,
+                 _dwT + 4 - _dwM, _dwBar + 24 + _dwM, 1);
+        _dwM += 1;
+    }
+}
+
+// ---- the tracks -------------------------------------------------------------
+//
+// One row per channel, in channel order, and a channel with no notes has no row
+// at all: a track list is a list of what is in the song, not of what a file
+// could have held. The row is a Logic one -- a name and an instrument on the
+// left, a clip on the right -- and the clip is a *picture of the notes*, the way
+// an arrange window shows a region, rather than an empty rectangle with a label.
+//
+// All of it is built once, here, because the song does not change while the DAW
+// is up: one walk of the note table at entry, against eighteen thousand rows a
+// *frame* if it were done in the drawing. What a clip is *filled* with is
+// separate (`dawMarks`): the notes of the visible window, resampled whenever the
+// window moves, so zooming in shows the real notes rather than a fixed sketch.
+private void dawPrepare() { // warp
+    dawChanColumn();
+    Daw.rowCh = [];
+    Daw.rowN = [];
+    Daw.rows = 0;
+    Daw.N = [];
+    _dwI = 1;
+    while (_dwI <= 16) {
+        Daw.N.add(0);
+        _dwI += 1;
+    }
+    // Pass one: the count, the tick range and the key range of every channel.
+    _dwCh = 1;
+    while (_dwCh <= 16) {
+        Daw.rowT0.add(-1);
+        Daw.rowT1.add(-1);
+        Daw.rowK0.add(999);
+        Daw.rowK1.add(-1);
+        _dwCh += 1;
+    }
+    _dwI = 1;
+    while (_dwI <= Song.notes) {
+        dawNoteChan(_dwI);
+        if (_dwC >= 1) {
+            Daw.N.set(_dwC, Daw.N.get(_dwC) + 1);
+            if (Daw.rowT0.get(_dwC) < 0) {
+                Daw.rowT0.set(_dwC, Note.tick.get(_dwI) + 0);
+            }
+            Daw.rowT1.set(_dwC, Note.tick.get(_dwI) + 0);
+            _dwK = Note.key.get(_dwI) + 0;
+            if (_dwK < Daw.rowK0.get(_dwC)) {
+                Daw.rowK0.set(_dwC, _dwK);
+            }
+            if (_dwK > Daw.rowK1.get(_dwC)) {
+                Daw.rowK1.set(_dwC, _dwK);
+            }
+        }
+        _dwI += 1;
+    }
+    // Every program change in the file, once: the marks below are drawn per row
+    // and scanning thirty thousand events a row a frame would be the whole
+    // screen's cost again.
+    Daw.pgC = [];
+    Daw.pgT = [];
+    Daw.pgP = [];
+    _dwI = 1;
+    while (_dwI <= Player.EvKind.length()) {
+        if (Player.EvKind.get(_dwI) == 2) {
+            Daw.pgC.add(Player.EvChan.get(_dwI) + 1);
+            Daw.pgT.add(Player.EvTick.get(_dwI) + 0);
+            Daw.pgP.add(Player.EvA.get(_dwI) + 0);
+        }
+        _dwI += 1;
+    }
+    // One key range for the whole arrangement: a row used to map its own lowest
+    // and highest key onto the strip's height, which drew the same note at a
+    // different height on every track -- Ch 3's three pitches filled a track
+    // while Ch 10's range of two octaves was squeezed into a sliver. A piano's
+    // own range (A0..C8) is what a reader expects a note's height to mean, and a
+    // file that goes outside it -- a drum kit's 0..127, a part transposed off the
+    // keyboard -- widens every row to the whole MIDI range instead.
+    Daw.kLo = 21;
+    Daw.kHi = 108;
+    _dwCh = 1;
+    while (_dwCh <= 16) {
+        if (Daw.rowK0.get(_dwCh) < Daw.kLo || Daw.rowK1.get(_dwCh) > Daw.kHi) {
+            Daw.kLo = 0;
+            Daw.kHi = 127;
+            _dwCh = 16;
+        }
+        _dwCh += 1;
+    }
+    // ... and then every row is given that range, because that is what the
+    // drawing reads: one number to change, and the hit tests cannot disagree.
+    _dwCh = 1;
+    while (_dwCh <= 16) {
+        Daw.rowK0.set(_dwCh, Daw.kLo);
+        Daw.rowK1.set(_dwCh, Daw.kHi);
+        _dwCh += 1;
+    }
+    // The rows: only the channels that answered.
+    _dwI = 1;
+    while (_dwI <= 16) {
+        if (Daw.N.get(_dwI) > 0) {
+            Daw.rows += 1;
+            Daw.rowCh.add(_dwI);
+            Daw.rowN.add(Daw.N.get(_dwI));
+        }
+        _dwI += 1;
+    }
+    // Channel -> row, so a note of the *visible window* can be drawn on its
+    // track without searching the rows once per note.
+    Daw.rowOf = [];
+    _dwI = 1;
+    while (_dwI <= 16) {
+        Daw.rowOf.add(0);
+        _dwI += 1;
+    }
+    _dwRow = 1;
+    while (_dwRow <= Daw.rows) {
+        Daw.rowOf.set(Daw.rowCh.get(_dwRow), _dwRow);
+        _dwRow += 1;
+    }
+    Daw.prepared = 1;
+    Daw.forNotes = Song.notes;
+}
+
+// `Note.chan`, for a song whose notes came out of the file rather than out of
+// the loader's own pass. A *baked* song imports its note table whole and never
+// runs `notes()` -- which is where the channel column is filled -- so the column
+// is rebuilt here from the event stream, once, on entry. The count is checked
+// against the note table first: a column that is off by one silently puts every
+// later note on the wrong track, and no row of a picture would look wrong enough
+// to say so.
+private void dawChanColumn() { // warp
+    if (Note.chan.length() >= Song.notes && Note.vel.length() >= Song.notes) {
+        return;
+    }
+    _dwI = 1;
+    _dwN = 0;
+    while (_dwI <= Player.EvKind.length()) {
+        if (Player.EvKind.get(_dwI) + 0 == 0) {
+            _dwN += 1;
+        }
+        _dwI += 1;
+    }
+    if (_dwN != Song.notes) {
+        return;                    // a stream that does not line up is no column
+    }
+    Note.chan = [];
+    Note.vel = [];
+    _dwI = 1;
+    while (_dwI <= Player.EvKind.length()) {
+        if (Player.EvKind.get(_dwI) + 0 == 0) {
+            Note.chan.add(Player.EvChan.get(_dwI) + 0);
+            Note.vel.add(Player.EvB.get(_dwI) + 0);
+        }
+        _dwI += 1;
+    }
+}
+
+// A note's channel (1..16) into `_dwC`. `Note.chan` is the loader's own column;
+// a song that somehow has none falls back to the hue the note was coloured by,
+// which *is* its channel on a one-track file.
+private void dawNoteChan(i) { // warp
+    _dwC = 1;
+    if (Note.chan.length() >= i) {
+        _dwC = Note.chan.get(i) + 1;
+    } elif (Note.trk.length() >= i) {
+        _dwC = Note.trk.get(i) + 1;
+    }
+    if (_dwC < 1) {
+        _dwC = 1;
+    }
+    if (_dwC > 16) {
+        _dwC = 16;
+    }
+}
+
+// A track's colour, into `_dwInk`. Eight hues, cycled: a channel number is not a
+// colour, and the point of the tab is telling two rows apart at a glance.
+// The region's floor: the track's own colour, very dark. A pen has no alpha at
+// full opacity -- `pageAlpha` fades the *whole* layer, not one stroke -- so the
+// tint is a second table, one shade per hue. Ten percent of the hue, on the
+// paper: enough to read a block as "this part", not enough to fight the notes.
+private void dawTint(ch) { // warp
+    _dwT0Fill = "#16212b";
+    _dwM = ch % 8;
+    if (_dwM == 2) {
+        _dwT0Fill = "#16251d";
+    } elif (_dwM == 3) {
+        _dwT0Fill = "#27211a";
+    } elif (_dwM == 4) {
+        _dwT0Fill = "#26191f";
+    } elif (_dwM == 5) {
+        _dwT0Fill = "#1e1b27";
+    } elif (_dwM == 6) {
+        _dwT0Fill = "#152427";
+    } elif (_dwM == 7) {
+        _dwT0Fill = "#25261a";
+    } elif (_dwM == 0) {
+        _dwT0Fill = "#251a1a";
+    }
+}
+
+private void dawHue(ch) { // warp
+    _dwInk = "#4da3ff";
+    _dwM = ch % 8;
+    if (_dwM == 2) {
+        _dwInk = "#7ee0a1";
+    } elif (_dwM == 3) {
+        _dwInk = "#ffb74d";
+    } elif (_dwM == 4) {
+        _dwInk = "#f48fb1";
+    } elif (_dwM == 5) {
+        _dwInk = "#b39ddb";
+    } elif (_dwM == 6) {
+        _dwInk = "#4dd0e1";
+    } elif (_dwM == 7) {
+        _dwInk = "#e6ee9c";
+    } elif (_dwM == 0) {
+        _dwInk = "#ef9a9a";
+    }
+}
+
+// A tick to the pane's x, into `_dwT`. The pane is a *window* on the song
+// (`Daw.viewAt` .. `+ Daw.viewSpan`), which is what the zoom sliders move.
+private void dawLaneX(t) { // warp
+    _dwT = _dwSide + 8 + (t - Daw.viewAt) * (Daw.laneR - _dwSide - 8) / Daw.viewSpan;
+}
+
+// ... and back: an x in the pane to the tick under it, into `_dwT`.
+private void dawLaneTick(x) { // warp
+    _dwT = Daw.viewAt + (x - _dwSide - 8) * Daw.viewSpan / (Daw.laneR - _dwSide - 8);
+}
+
+// Where a row's top is, into `_dwY`: rows scroll (`Daw.rowAt`) as well as zoom.
+private void dawRowY(row) { // warp
+    _dwY = _dwBar + 24 + (row - Daw.rowAt) * Daw.rowH;
+}
+
+// ---- the view ---------------------------------------------------------------
+//
+// Everything the pane's geometry depends on, once a frame: the lane's right
+// edge (the event list moves it), how many ticks fit, where the pane sits, how
+// tall a track is and which row it starts at. Both the drawing and the hit
+// tests read it, so a click and the picture can never disagree.
+private void dawView() { // warp
+    // The list is a panel *over* the arrangement, the way an event list floats
+    // over an arrange window -- not a column that squeezes it. Cutting the lane
+    // instead was the first try and it is the wrong trade: at 480 pixels the
+    // table's eight columns took half the stage, and the arrangement was left
+    // nineteen pixels of clip.
+    //
+    // So on a stage too narrow to show both, the panel is what is on screen and
+    // the arrangement steps aside (`Daw.pane`): a table that fits is worth more
+    // than a picture of four notes.
+    Daw.pane = 1;
+    // A list is 300 pixels of table: the eight columns were laid out for that
+    // width, and a panel stretched to half the stage spreads them so far apart
+    // that a row stops reading as a row. The stage's own share only sets a floor.
+    // Wide enough for four tabs and three chips of Chinese, which is two cells a
+    // character and the reason this is 0.44 and not the 0.30 an English table
+    // would need. A translated panel is not a narrower panel; it is a panel with
+    // fewer columns that still has to say everything.
+    Daw.evW = Pte.wide * 0.44;
+    if (Daw.evW < 170) {
+        Daw.evW = 170;
+    }
+    if (Daw.evW > 340) {
+        Daw.evW = 340;
+    }
+    // ... and never so wide that the arrangement beside it is a slot. A 480-pixel
+    // Scratch stage has forty pixels of rail, a hundred and forty of tracks and
+    // three hundred left for everything else: a list that took 44% of it left a
+    // hundred and six pixels of lane, which is three bars and no picture. The
+    // list gives way to a hundred and fifty pixels of lane, and only a stage too
+    // small for *that* hands the whole pane to the table.
+    _dwWay = Pte.wide - Daw.railW - 110 - 150;
+    if (Daw.evW > _dwWay) {
+        Daw.evW = _dwWay;
+    }
+    if (Pte.wide - Daw.evW < Daw.side + 60 || Daw.evW < 150) {
+        Daw.pane = 0;
+        Daw.evW = Pte.wide - Daw.railW - 1;
+    }
+    // The width it takes *right now*: the panel slides in over a few frames and
+    // the arrangement's right edge is the same number, so the two move together
+    // and no note is ever drawn under the table.
+    Daw.evOn = Daw.evW * Daw.evA;
+    if (Daw.pane == 0) {
+        Daw.evOn = Daw.evW;
+    }
+    Daw.laneR = Pte.wide - 10 - Daw.evOn;
+    if (Daw.laneR < Daw.side + 40) {
+        Daw.laneR = Daw.side + 40;
+    }
+    // The sliders' own box: at the right end of the bar, two short tracks. Their
+    // x is what the master block steps back from, so the two never collide.
+    Daw.zX0 = Pte.wide - 88;
+    Daw.zX1 = Pte.wide - 12;
+    Daw.zY0 = 13;
+    Daw.zY1 = 30;
+    // Horizontal: the window is the song cut into `zx` screens, and it follows
+    // the playhead -- a song that is playing scrolls without being touched, and
+    // one that is paused stays exactly where the reader put it.
+    if (Daw.zx < 1) {
+        Daw.zx = 1;
+    }
+    if (Daw.zx > 16) {
+        Daw.zx = 16;
+    }
+    // The window follows the *lane's* width, so a bar is always the same number
+    // of pixels: `zx` screens means the whole song across the arrangement at
+    // full width, and a list that has taken a third of the stage takes a third
+    // of the *song* with it. Squeezing the same span into the narrower lane --
+    // which is what this was -- is a zoom-out that nothing asked for: every bar
+    // shrinks, and the note under the pointer moves out from under it the frame
+    // the panel opens. Narrowing the window instead moves nothing: the
+    // arrangement's left edge is the window's left edge, so every note keeps the
+    // x it had and only the right-hand end of the song is cut off.
+    _dwLaneFull = Pte.wide - 10 - Daw.side - 8;
+    if (_dwLaneFull < 1) {
+        _dwLaneFull = 1;
+    }
+    _dwLaneNow = Daw.laneR - Daw.side - 8;
+    if (_dwLaneNow < 1) {
+        _dwLaneNow = 1;
+    }
+    Daw.viewSpan = Song.ticks / Daw.zx * _dwLaneNow / _dwLaneFull;
+    if (Daw.viewSpan < 64) {
+        Daw.viewSpan = 64;
+    }
+    if (Tick.active == 1 && Song.ticks > Daw.viewSpan) {
+        if (Daw.follow == 1) {
+            // Scroll in play: the window is moved so the playhead sits in the
+            // middle of the lane, and it is *eased* there over about a tenth of
+            // a second. At the top of the song the gap is negative and clamped
+            // away by the floor below, so the playhead crosses from the left
+            // edge to the middle on its own and the tracks start moving under
+            // it there; a window dragged off the playhead eases back, so the
+            // cursor slides home instead of the picture jumping.
+            //
+            // The rate is on the wall clock, not on this call: this runs many
+            // times a frame, and a step per call would jump the whole way the
+            // first frame.
+            _dwT2 = _dwStep2 * 10;
+            if (_dwT2 > 1) {
+                _dwT2 = 1;
+            }
+            _dwK1 = Tick.tick - (Daw.viewAt + Daw.viewSpan * 0.5);
+            if (_dwK1 > 0.5 || _dwK1 < -0.5) {
+                Daw.viewAt = Daw.viewAt + _dwK1 * _dwT2;
+            }
+        } elif (Tick.tick < Daw.viewAt || Tick.tick > Daw.viewAt + Daw.viewSpan * 0.85) {
+            Daw.viewAt = Tick.tick - Daw.viewSpan * 0.15;
+        }
+    }
+    if (Daw.viewAt > Song.ticks - Daw.viewSpan) {
+        Daw.viewAt = Song.ticks - Daw.viewSpan;
+    }
+    if (Daw.viewAt < 0) {
+        Daw.viewAt = 0;
+    }
+    // Vertical: a track's height from `zy`, then how many of them fit and which
+    // one the pane starts at.
+    Daw.rowH = 12 + (Daw.zy - 1) * 14;
+    Daw.fit = Operators.math("floor", (Screen.h - 30 - (_dwBar + 24)) / Daw.rowH);
+    if (Daw.fit < 1) {
+        Daw.fit = 1;
+    }
+    if (Daw.rowAt < 1) {
+        Daw.rowAt = 1;
+    }
+    if (Daw.rowAt > Daw.rows - Daw.fit + 1) {
+        Daw.rowAt = Daw.rows - Daw.fit + 1;
+    }
+    if (Daw.rowAt < 1) {
+        Daw.rowAt = 1;
+    }
+}
+
+// A zoom slider's position as a fraction of its track, into `Daw.zBox`'s
+// counterpart: `zx` or `zy` -- 0..1 in, the knob's fraction out.
+private void dawZoomFrac(which) { // warp
+    _dwFr = 0;
+    _dwKn = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    if (_dwKn <= Daw.zX0) {
+        _dwFr = 0;
+    } elif (_dwKn >= Daw.zX1) {
+        _dwFr = 1;
+    } else {
+        _dwFr = (_dwKn - Daw.zX0) / (Daw.zX1 - Daw.zX0);
+    }
+    _dwV = Operators.round(_dwFr * 15) + 1;
+    if (which == 2) {
+        _dwV = Operators.round(_dwFr * 7) + 1;
+    }
+}
+
+// Set the horizontal zoom from the slider: `Daw.zx`, with the pane's centre
+// kept where it was -- zooming should look like a lens, not like a jump.
+// Parameters are read-only in this language, so the clamp is a scratch.
+private void dawZoomX(v) { // warp
+    _dwV = v;
+    if (_dwV < 1) {
+        _dwV = 1;
+    }
+    if (_dwV > 16) {
+        _dwV = 16;
+    }
+    if (_dwV == Daw.zx) {
+        return;
+    }
+    _dwFr = (Daw.viewAt + Daw.viewSpan / 2) / Song.ticks;
+    Daw.zx = _dwV;
+    dawView();
+    Daw.viewAt = _dwFr * Song.ticks - Daw.viewSpan / 2;
+    dawView();
+    Piano.drawn = -1;
+}
+
+private void dawZoomY(v) { // warp
+    _dwV = v;
+    if (_dwV < 1) {
+        _dwV = 1;
+    }
+    if (_dwV > 8) {
+        _dwV = 8;
+    }
+    if (_dwV == Daw.zy) {
+        return;
+    }
+    Daw.zy = _dwV;
+    dawView();
+    Piano.drawn = -1;
+}
+
+// Which track's pitch knob the pointer is on, into `Daw.knobRow` (0 none). The
+// knob is a circle at the right end of a channel strip; the box is square around
+// it because a pointer aimed at a six-pixel circle is a pointer aiming at a
+// guess.
+// Which knob is under the pointer, into `Daw.hovRow` and `Daw.hovKind` --
+// 0 when there is none. It is computed every frame rather than only on a press,
+// because a knob answers a pointer that merely rests on it: the tooltip is the
+// value, and a value that appears only after a click is a value nobody reads.
+private void dawKnobHit() { // warp
+    Daw.hovRow = 0;
+    Daw.hovKind = 0;
+    if (Daw.rowH < 32) {
+        return;
+    }
+    _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    _dwPY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+    // The two discs: pan is centred at `side - 27` and pitch at `side - 11`, and
+    // a disc is twelve pixels across. The bands do not overlap, so a pointer
+    // between them belongs to neither.
+    if (_dwPX > Daw.side - 34 && _dwPX < Daw.side - 19) {
+        Daw.hovKind = 1;
+    } elif (_dwPX > Daw.side - 18 && _dwPX < Daw.side - 3) {
+        Daw.hovKind = 2;
+    } elif (_dwPX > Daw.railW + 42 && _dwPX < Daw.side - 24) {
+        // The fader between them: a slot is a control with a travel, not a
+        // picture of one, and it was the only strip control a pointer could not
+        // move.
+        Daw.hovKind = 3;
+    }
+    if (Daw.hovKind == 0) {
+        return;
+    }
+    _dwRow = Daw.rowAt;
+    while (_dwRow < Daw.rowAt + Daw.fit && _dwRow <= Daw.rows) {
+        dawRowY(_dwRow);
+        if (_dwPY > _dwY + 19 && _dwPY < _dwY + 35) {
+            Daw.hovRow = _dwRow;
+            return;
+        }
+        _dwRow += 1;
+    }
+}
+
+// A track's pitch bend, in MIDI's own numbers: -8192..+8191, where 4096 is a
+// semitone, so the knob swings the two semitones every synth's bend range is
+// born with. The dispatcher reads `Mix.pitch` when a note starts, so the part is
+// retuned from the next note; one already sounding keeps the pitch it began
+// with, which is what a pitch control does and not what a wheel does.
+// The pan knob's own setter, the same shape as `dawPitch`: clamp, round, publish.
+private void dawPan(ch, v) { // warp
+    // MIDI's own pan numbers, the ones the file sends: 64 is the centre, the
+    // left end is -64 and the right +63. The voice is told in the mixer's
+    // hundredths (`voice.inc.jsw`), so the two scales meet in exactly one place.
+    _dwV = v;
+    if (_dwV > 63) {
+        _dwV = 63;
+    }
+    if (_dwV < -64) {
+        _dwV = -64;
+    }
+    _dwV = Operators.round(_dwV);
+    if (_dwV == Mix.pan.get(ch)) {
+        return;
+    }
+    Mix.pan.set(ch, _dwV);
+    Mix.epoch += 1;
+    Piano.drawn = -1;
+}
+
+private void dawPitch(ch, v) { // warp
+    // A parameter is read-only in this language, so the clamp is a scratch.
+    _dwV = v;
+    if (_dwV > 8191) {
+        _dwV = 8191;
+    }
+    if (_dwV < -8192) {
+        _dwV = -8192;
+    }
+    _dwV = Operators.round(_dwV);
+    if (_dwV == Mix.pitch.get(ch)) {
+        return;
+    }
+    Mix.pitch.set(ch, _dwV);
+    // The repaint signature carries `Mix.epoch`; a knob the reader turned has to
+    // reach the screen the same way a controller does.
+    Mix.epoch += 1;
+    Piano.drawn = -1;
+}
+
+private void dawVol(ch, v) { // warp
+    _dwV = v;
+    if (_dwV > 127) {
+        _dwV = 127;
+    }
+    if (_dwV < 0) {
+        _dwV = 0;
+    }
+    _dwV = Operators.round(_dwV);
+    if (_dwV == Mix.vol.get(ch)) {
+        return;
+    }
+    Mix.vol.set(ch, _dwV);
+    Mix.epoch += 1;
+    Piano.drawn = -1;
+}
+
+// Click a knob and it belongs to the reader: the bit for that control flips, and
+// from then on the file's own controllers skip it (see the `_k == 3/4/5` branches
+// in `core.jsw`). The knob still turns -- a lock is not a disable.
+private void dawLock(ch, kind) { // warp
+    _dwV = 1;
+    if (kind == 2) {
+        _dwV = 2;
+    }
+    if (kind == 3) {
+        _dwV = 4;
+    }
+    if (Operators.math("floor", Mix.lock.get(ch) / _dwV) % 2 == 1) {
+        Mix.lock.set(ch, Mix.lock.get(ch) - _dwV);
+    } else {
+        Mix.lock.set(ch, Mix.lock.get(ch) + _dwV);
+        // The wheel is the one control whose value is *not* the reader's: it sits
+        // where the file last bent it, so locking pitch mid-bend would freeze a
+        // part two semitones up. Locking takes the wheel back to rest and leaves
+        // the knob's own bend alone.
+        if (kind == 2) {
+            Mix.bend.set(ch, 0);
+        }
+    }
+    Mix.epoch += 1;
+    Piano.drawn = -1;
+}
+
+// Which slider the pointer is over, into `Daw.zBox` (0 none). The whole pill is
+// the target, not the groove: the glyph at its left end is as much of the
+// control as the track is, and a reader who grabs it expects it to move.
+private void dawZoomHit() { // warp
+    Daw.zBox = 0;
+    _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    _dwPY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+    if (_dwPX >= Daw.zX0 - 20 && _dwPX <= Daw.zX1 + 6) {
+        if (_dwPY >= Daw.zY0 - 8 && _dwPY <= Daw.zY0 + 8) {
+            Daw.zBox = 1;
+        } elif (_dwPY >= Daw.zY1 - 8 && _dwPY <= Daw.zY1 + 8) {
+            Daw.zBox = 2;
+        }
+    }
+}
+
+// The two magnifiers, the way an arrange window draws them: a pill each, with
+// the axis at its left end, a groove, and a knob. Logic's knob is a circle; at
+// fourteen pixels tall a circle is a smudge, so this one is a vertical bar --
+// the same reading in two strokes.
+private void dawZoomDraw() { // warp
+    pageFill("#151d27", Daw.zX0 - 19, Daw.zY0 - 7, Daw.zX1 + 5, Daw.zY0 + 7);
+    pageFill("#151d27", Daw.zX0 - 19, Daw.zY1 - 7, Daw.zX1 + 5, Daw.zY1 + 7);
+    dawAxis(1, Daw.zX0 - 12, Daw.zY0);
+    dawAxis(0, Daw.zX0 - 12, Daw.zY1);
+    dawZoomBar(Daw.zY0, (Daw.zx - 1) / 15, "#4da3ff");
+    dawZoomBar(Daw.zY1, (Daw.zy - 1) / 7, "#7ee0a1");
+}
+
+// The double arrow on a pill: up/down for the track height, left/right for the
+// window. Five strokes each, which is the whole budget a glyph this size has.
+private void dawAxis(vert, x, y) { // warp
+    pageRule("#7f93a6", x, y - 4, x, y + 4, 1.6);
+    if (vert == 1) {
+        pageRule("#7f93a6", x - 2, y - 2, x, y - 4, 1.6);
+        pageRule("#7f93a6", x + 2, y - 2, x, y - 4, 1.6);
+        pageRule("#7f93a6", x - 2, y + 2, x, y + 4, 1.6);
+        pageRule("#7f93a6", x + 2, y + 2, x, y + 4, 1.6);
+    } else {
+        pageRule("#7f93a6", x - 2, y - 2, x - 4, y, 1.6);
+        pageRule("#7f93a6", x - 2, y + 2, x - 4, y, 1.6);
+        pageRule("#7f93a6", x + 2, y - 2, x + 4, y, 1.6);
+        pageRule("#7f93a6", x + 2, y + 2, x + 4, y, 1.6);
+    }
+}
+
+private void dawZoomBar(y, f, ink) { // warp
+    pageRule("#2b3745", Daw.zX0, y, Daw.zX1, y, 3);
+    _dwKn = Daw.zX0 + (Daw.zX1 - Daw.zX0) * f;
+    if (_dwKn > Daw.zX0) {
+        pageRule(ink, Daw.zX0, y, _dwKn, y, 3);
+    }
+    pageRule("#e9f2fb", _dwKn, y - 6, _dwKn, y + 6, 3);
+}
+
+// The number under a slider while it is being read, as a chip -- a knob tells a
+// reader where they are, not how far they have gone. It follows the knob, and
+// stays inside the stage when the knob is at its right end.
+//
+// Drawn last, because it hangs below the bar and the ruler is painted after the
+// transport.
+private void dawZoomTip() { // warp
+    _dwV = 0;
+    if (Daw.zDrag > 0) {
+        _dwV = Daw.zDrag;
+    } elif (Daw.zBox > 0) {
+        _dwV = Daw.zBox;
+    }
+    if (_dwV == 0) {
+        return;
+    }
+    if (_dwV == 1) {
+        _dwKn = Daw.zX0 + (Daw.zX1 - Daw.zX0) * (Daw.zx - 1) / 15;
+        _dwT0 = Daw.zY0;
+        _dwS = join(Operators.round(Song.ticks / Daw.zx / 64 * 10) / 10, " ^bars");
+    } else {
+        _dwKn = Daw.zX0 + (Daw.zX1 - Daw.zX0) * (Daw.zy - 1) / 7;
+        _dwT0 = Daw.zY1;
+        _dwS = join(Daw.rowH, " ^px");
+    }
+    pteWidth(_dwS, 0.62 * Pte.pz);
+    _dwX0 = _dwKn - Pte.w / 2 - 6;
+    if (_dwX0 + Pte.w + 12 > Pte.wide - 3) {
+        _dwX0 = Pte.wide - 3 - Pte.w - 12;
+    }
+    if (_dwX0 < 3) {
+        _dwX0 = 3;
+    }
+    // Under the bar, not under the knob: the two sliders are fifteen pixels
+    // apart, and a chip that hangs off the top one covers the bottom one.
+    _dwY0 = Daw.bar + 4;
+    pageFill("#0a0f15", _dwX0, _dwY0, _dwX0 + Pte.w + 12, _dwY0 + 15);
+    pageRule("#39485a", _dwX0, _dwY0, _dwX0 + Pte.w + 12, _dwY0, 1);
+    pageRule("#39485a", _dwX0, _dwY0 + 15, _dwX0 + Pte.w + 12, _dwY0 + 15, 1);
+    pageText(_dwS, _dwX0 + 6, _dwY0 + 11, "#e2ecf6", 0.62);
+}
+
+// One row: the header on the left, the clip on the right. The header is two
+// lines when the row is tall enough to hold them and one when it is not -- the
+// vertical zoom can make a track 16 pixels high, and a second line hanging out
+// of it is worse than no second line.
+private void dawTrackRow(row) { // warp
+    _dwCh = Daw.rowCh.get(row);
+    dawRowY(row);
+    dawHue(_dwCh);
+    _dwHue = _dwInk;
+    dawTint(_dwCh);
+    // The row under the pointer, lit: the same "this one" a reader gets from a
+    // pointer anywhere else in an application.
+    dawRowHit(row);
+    if (Daw.rail == 0 && _dwHover == 1) {
+        // Square, because a row is: from the rail's own rule to the column rule,
+        // and not a pixel further.
+        dawRect("#161e27", Daw.railW + 1, _dwY + 2, _dwSide - 1, _dwY + Daw.rowH - 3);
+    }
+    // The header: a colour tab, the channel, and what it is playing with.
+    pageFill(_dwHue, Daw.railW + 11, _dwY + 4, Daw.railW + 15, _dwY + Daw.rowH - 6);
+    // The track's number, in the gutter before its name -- the one thing on a
+    // header that is never abbreviated, and the name that a reader says out loud
+    // ("track four"). It is `row`, not the channel: two parts of one channel are
+    // two rows.
+    pageText(join(row, ""), Daw.railW + 3, _dwY + 12, "#4a5867", 0.5);
+    // A box, then the channel, then the patch it is playing *now*. The box is the
+    // track's own square -- empty because nothing here is a switch yet -- and the
+    // name is the one thing on the header that says what the part will sound
+    // like, taken from the same program change the file sent.
+    pageFill("#0a1017", Daw.railW + 18, _dwY + 5, Daw.railW + 25, _dwY + 12);
+    pageRule("#2b3a4a", Daw.railW + 18, _dwY + 5, Daw.railW + 25, _dwY + 5, 1);
+    pageRule("#2b3a4a", Daw.railW + 18, _dwY + 12, Daw.railW + 25, _dwY + 12, 1);
+    pageRule("#2b3a4a", Daw.railW + 18, _dwY + 5, Daw.railW + 18, _dwY + 12, 1);
+    pageRule("#2b3a4a", Daw.railW + 25, _dwY + 5, Daw.railW + 25, _dwY + 12, 1);
+    pageText(join("Ch ", _dwCh), Daw.railW + 30, _dwY + 13, "#e6edf5", 0.85);
+    dawPatch(_dwCh);
+    pageText(_dwS, Daw.railW + 54, _dwY + 12, "#9fb2c4", 0.55);
+    if (Daw.rowH >= 32) {
+        dawHeader(_dwCh);
+    }
+    // The part's own level, and how many notes it has when the column is wide
+    // enough to hold both: `Vol` is CC7, the number the fader beside it is
+    // showing, so the strip reads as one control rather than as a bar with a
+    // number somewhere else. The notes count is the first thing to go -- a
+    // header that says "VOL:75 NOTES:270" over "Ch 1" says nothing at all.
+    tr("^Vol:", "音量:");
+    _dwS = join(_tr, join(Operators.round(Mix.vol.get(_dwCh)), ""));
+    if (Daw.side >= 160) {
+        tr("^Notes:", "音符:");
+        _dwS = join(_dwS, join(" ", join(_tr, Daw.rowN.get(row))));
+    }
+    pageTextRight(_dwS, _dwSide - 8, _dwY + 13, "#8fa4b8", 0.5);
+    // The clip: the span of ticks the channel plays over, *clipped to the
+    // window*, so a part that starts before the left edge is a bar that runs off
+    // it rather than a picture of the whole song squeezed into the pane.
+    //
+    // A part with nothing in the window draws no clip -- which is a branch and
+    // not an early exit: the row's own edge is drawn below, and a `return` here
+    // would leave the one track that is off screen as the one track without a
+    // separator under it.
+    dawLaneX(Daw.rowT0.get(row));
+    _dwX0 = _dwT;
+    dawLaneX(Daw.rowT1.get(row) + 8);
+    _dwX1 = _dwT;
+    if (_dwX0 < _dwSide + 8) {
+        _dwX0 = _dwSide + 8;
+    }
+    if (_dwX1 > Daw.laneR) {
+        _dwX1 = Daw.laneR;
+    }
+    if (_dwX1 > _dwX0 && _dwX0 < Daw.laneR) {
+        if (_dwX1 - _dwX0 < 3) {
+            _dwX1 = _dwX0 + 3;
+            if (_dwX1 > Daw.laneR) {
+                _dwX1 = Daw.laneR;
+            }
+        }
+        // A *region*: a block of the track's colour, with the notes drawn on top
+        // of it and darker -- the way an arrange window draws a MIDI region in
+        // Logic, and the reason a row reads as a piece of music rather than as a
+        // line of dots on black. The fill is a stack of thin rules (`dawRect`):
+        // the pen's stroke ends are round, so one thick band the height of a row
+        // is a pill that bulges into the tracks column.
+        _dwRow2 = 0;
+        if (Daw.rowH >= 24) {
+            _dwRow2 = 1;
+        }
+        if (_dwRow2 == 1) {
+            dawRect(_dwT0Fill, _dwX0, _dwY + 3, _dwX1, _dwY + Daw.rowH - 5);
+            // The region's own header, two pixels of the bright colour along its
+            // top edge, and its name on that bar.
+            pageRule(_dwHue, _dwX0, _dwY + 3, _dwX1, _dwY + 3, 2);
+            pageRule(_dwHue, _dwX0, _dwY + 3, _dwX0, _dwY + Daw.rowH - 5, 1);
+        } else {
+            pageRule(_dwHue, _dwX0, _dwY + 3, _dwX1, _dwY + 3, 1);
+            pageRule(_dwHue, _dwX0, _dwY + Daw.rowH - 4, _dwX1, _dwY + Daw.rowH - 4, 2.5);
+        }
+    }
+    // Program changes: a rule across the row at the tick, with the program's own
+    // number in a box at its top -- the way an arrange window marks a patch
+    // change, and the only mark on a lane that is not a note. A reader hunting
+    // for "where does this part change instrument" is looking for this.
+    if (Daw.rowH >= 24) {
+        _dwI = 1;
+        while (_dwI <= Daw.pgT.length()) {
+            if (Daw.pgC.get(_dwI) == _dwCh) {
+                dawLaneX(Daw.pgT.get(_dwI));
+                if (_dwT > Daw.side + 6 && _dwT < Daw.laneR - 10) {
+                    pageRule("#f5c451", _dwT, _dwY + 3, _dwT, _dwY + Daw.rowH - 5, 1.2);
+                    if (Daw.rowH >= 32) {
+                        _dwQ = Daw.pgP.get(_dwI) + 0;
+                        _dwS = join(_dwQ, "");
+                        if (_dwQ < 10) {
+                            _dwS = join("0", _dwS);
+                        }
+                        dawRect("#0a1017", _dwT, _dwY + 2, _dwT + 16, _dwY + 16);
+                        pageRule("#f5c451", _dwT, _dwY + 2, _dwT + 16, _dwY + 2, 1);
+                        pageRule("#f5c451", _dwT, _dwY + 16, _dwT + 16, _dwY + 16, 1);
+                        pageRule("#f5c451", _dwT, _dwY + 2, _dwT, _dwY + 16, 1);
+                        pageRule("#f5c451", _dwT + 16, _dwY + 2, _dwT + 16, _dwY + 16, 1);
+                        pageText(_dwS, _dwT + 2, _dwY + 13, "#f5c451", 0.62);
+                    }
+                }
+            }
+            _dwI += 1;
+        }
+    }
+    pageRule("#1c242e", 0, _dwY + Daw.rowH - 2, Pte.wide, _dwY + Daw.rowH - 2, 1);
+}
+
+// What a channel is playing with, into `_dwS`: the program change the file sent
+// last, in the tone list's own words. The ninth channel is a drum channel and
+// reads from the kit list instead -- the same program number there is a *set*,
+// not a patch, which is why the two tables are two tables.
+private void dawPatch(ch) { // warp
+    _dwP = Mix.prog.get(ch) + 0;
+    if (_dwP < 0) {
+        _dwP = 0;
+    }
+    if (_dwP > 127) {
+        _dwP = 127;
+    }
+    if (ch == 10) {
+        // A kit is chosen by the nearest set at or below the program, so a file
+        // that sends 47 still gets the power kit rather than a blank.
+        _dwQ = 1;
+        _dwI = 1;
+        while (_dwI <= Player.kitPc.length()) {
+            if (Player.kitPc.get(_dwI) <= _dwP) {
+                _dwQ = _dwI;
+            }
+            _dwI += 1;
+        }
+        _dwS = Player.kitName.get(_dwQ);
+    } else {
+        _dwS = Player.pgmName.get(_dwP + 1);
+    }
+}
+
+// Is the pointer inside row `row`? 1 or 0, which is all a highlight needs.
+private void dawRowHit(row) { // warp
+    pageLayout();
+    _dwHover = 0;
+    // Its own two numbers: this is called from inside the row's own drawing,
+    // and `_dwX`/`_dwY` there are the row's position. Sharing them drew all
+    // sixteen rows on top of the pointer.
+    _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    _dwPY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+    dawRowY(row);
+    if (_dwPX > Daw.railW && _dwPY >= _dwY + 2 && _dwPY <= _dwY + Daw.rowH - 2) {
+        _dwHover = 1;
+    }
+}
+
+// What a channel is playing, into `_dwS`: the range of keys it covers, which is
+// what the *picture beside it* is drawn across -- so the label and the clip
+// explain each other -- or the drums, whose range is every key on the kit and
+// says nothing.
+// The channel strip under a track's name: mute, solo, volume, pan -- the four
+// things an arrange window puts there, in the order it puts them. Read-only in
+// V5 (the footer says so), but the *values* are live: `Mix.vol` and `Mix.pan` are
+// the file's own CC7 and CC10, written by the dispatcher as the song plays, so a
+// file that rides its faders draws them moving. `Mix.epoch` -- bumped on every
+// controller -- is in `dawSig`, so the movement is seen.
+private void dawHeader(ch) { // warp
+    _dwCY = _dwY + 27;
+    _dwBX = Daw.railW + 16;
+    dawBtn(_dwBX, "|M");
+    dawBtn(_dwBX + 13, "|S");
+    // The volume: all of what is left between the buttons and the knob, because
+    // a fader that is a stub is a fader nobody can read.
+    _dwPX = Daw.railW + 46;
+    _dwPY = _dwSide - 38;
+    // A trough, not a hairline: a rounded rectangle with a rail along its top and
+    // its bottom (`pageFill` on a seven-pixel box is a pill -- one band of
+    // strokes with round caps is exactly that shape), so the fader reads as a
+    // slot with a slider in it rather than as a score line.
+    // A stack of thin rules, not `pageFill`: a band of sixteen-pixel strokes on a
+    // seven-pixel box is a pill that bulges eight pixels past the row and covers
+    // the M and S buttons beside it.
+    dawRect("#0a1017", _dwPX, _dwCY - 4, _dwPY, _dwCY + 4);
+    pageRule("#22303d", _dwPX - 1, _dwCY - 5, _dwPY + 1, _dwCY - 5, 1);
+    pageRule("#22303d", _dwPX - 1, _dwCY + 5, _dwPY + 1, _dwCY + 5, 1);
+    // The meter: what the part asked for at the last note, in the strip's own
+    // green until it is loud enough to matter. 0x6f -- 111 of 127, which is where
+    // a mix starts to lean on the top of the range -- is the amber, and past 122
+    // the last five are red. It is the note's own level, so it moves with the
+    // music whether or not anything is dragging the fader.
+    _dwV = Mix.lvlD.get(ch) + 0;
+    if (_dwV > 127) {
+        _dwV = 127;
+    }
+    if (_dwV > 0) {
+        _dwT0 = _dwPX + (_dwPY - _dwPX) * _dwV / 127;
+        _dwM = "#4ade80";
+        if (_dwV >= 111) {
+            _dwM = "#f5c451";
+        }
+        if (_dwV >= 122) {
+            _dwM = "#ef5350";
+        }
+        pageRule(_dwM, _dwPX, _dwCY, _dwT0, _dwCY, 3.4);
+    }
+    // The fader's own position, drawn over the meter: thin, pale, and as tall as
+    // the trough, so it is the one thing in the strip a reader can put a finger
+    // on. It follows CC7 -- a file that changes its volume mid-song moves it.
+    _dwV = Mix.vol.get(ch) + 0;
+    if (_dwV < 0) {
+        _dwV = 0;
+    }
+    if (_dwV > 127) {
+        _dwV = 127;
+    }
+    _dwT0 = _dwPX + (_dwPY - _dwPX) * _dwV / 127;
+    _dwM = "#dbe6f1";
+    if (Operators.math("floor", Mix.lock.get(ch) / 4) % 2 == 1) {
+        _dwM = "#ef5350";
+    }
+    pageRule(_dwM, _dwT0, _dwCY - 6, _dwT0, _dwCY + 6, 2.2);
+    // Two round knobs, pan then pitch -- the order a mixer writes them in, and
+    // the order the reader asked for: pan on the left, pitch on its right. Both
+    // are round because a pointer on a circle is the only way to show a value
+    // that swings both ways in this much room, and both are turned the same way
+    // (a vertical drag), because two knobs with two gestures is a trap.
+    _dwPX = _dwSide - 27;
+    dawKnob(_dwPX, _dwCY, Mix.pan.get(ch) / 64,
+            Operators.math("floor", Mix.lock.get(ch) / 1) % 2);
+    _dwPX = _dwSide - 11;
+    // The pointer shows the pitch the part is sounding at: the bend the reader
+    // set, plus whatever the file's own wheel is doing -- `Mix.bend` is in tenths
+    // of a semitone, so it becomes a bend by a factor of 409.6. MIDI's own
+    // -8192..8191 is the full swing.
+    _dwV = Mix.pitch.get(ch) + Mix.bend.get(ch) * 409.6;
+    if (_dwV > 8191) {
+        _dwV = 8191;
+    }
+    if (_dwV < -8192) {
+        _dwV = -8192;
+    }
+    dawKnob(_dwPX, _dwCY, _dwV / 8192,
+            Operators.math("floor", Mix.lock.get(ch) / 2) % 2);
+}
+
+// One knob: a disc, a needle at `frac` of its swing (-1 .. +1), and the tick
+// that says where its rest position is.
+private void dawKnob(x, y, frac, lock) { // warp
+    // A parameter is read-only in this language, so the clamp goes through a
+    // scratch: `frac = 1` in a block body is a compile error, not an assignment.
+    _dwA = frac;
+    if (_dwA > 1) {
+        _dwA = 1;
+    }
+    if (_dwA < -1) {
+        _dwA = -1;
+    }
+    // `pageFill` on a twelve-pixel box is a disc: one band of strokes with round
+    // caps is exactly that shape.
+    pageFill("#2b3644", x - 6, y - 6, x + 6, y + 6);
+    _dwA = _dwA * 135;
+    // Red is the lock: this knob is the reader's, and the song's controllers no
+    // longer move it. The needle stays where the reader left it, so the colour is
+    // the only thing that can say why the number has stopped following the file.
+    _dwInk = "#e9f2fb";
+    if (lock == 1) {
+        _dwInk = "#ef5350";
+    }
+    pageRule(_dwInk, x, y,
+             x + Operators.math("sin", _dwA) * 4.4,
+             y - Operators.math("cos", _dwA) * 4.4, 1.6);
+    // A centre mark, so a knob at rest says it is at rest.
+    pageRule("#5a6b7d", x, y - 8, x, y - 6.5, 1.4);
+}
+
+// The knob's value, beside the knob the pointer is resting on. Two numbers, and
+// they are the two the strip cannot show: a twelve-pixel disc says "left of
+// centre", not "-43", and the pointer is the only thing that knows which of the
+// two discs it is on.
+//
+// It is drawn from the *live* state -- `Mix.pan` and `Mix.pitch + Mix.bend`, the
+// same numbers the needles use -- so a file that moves the wheel moves the
+// number, and a knob being dragged shows the value it is being dragged to.
+private void dawKnobTip() { // warp
+    // Published: the tag is pixels, and pixels are the one thing a test cannot
+    // read. `Daw.tip` is what it says, or empty when there is no tag.
+    Daw.tip = "";
+    // The drag wins over the hover. A knob is turned by dragging, and a drag
+    // walks the pointer off a twelve-pixel disc within four pixels -- so a tag
+    // that only knew about the hover vanished exactly when the reader needed it,
+    // which is while they were turning the knob and could not see the value.
+    if (Daw.knobRow > 0) {
+        _dwRow = Daw.knobRow;
+        _dwKd = Daw.knobKind;
+    } elif (Daw.hovRow > 0) {
+        _dwRow = Daw.hovRow;
+        _dwKd = Daw.hovKind;
+    } else {
+        return;
+    }
+    if (Daw.rowH < 32) {
+        return;
+    }
+    _dwCh = Daw.rowCh.get(_dwRow);
+    dawRowY(_dwRow);
+    _dwCY = _dwY + 27;
+    _dwPX = Daw.side - 27;
+    if (_dwKd == 2) {
+        _dwPX = Daw.side - 11;
+        // MIDI's own number, the one the file would have sent: -8192 is two
+        // semitones down, +8191 two up. The reader's bend and the file's wheel
+        // add up, so a song that bends a part moves the tag.
+        _dwV = Mix.pitch.get(_dwCh) + Mix.bend.get(_dwCh) * 409.6;
+        _dwS = join(Operators.round(abs(_dwV)), "");
+        if (_dwV >= 0) {
+            _dwS = join("+", _dwS);
+        } else {
+            _dwS = join("-", _dwS);
+        }
+        tr("Pitch: ", "音高: ");
+    } else {
+        _dwS = join(Operators.round(Mix.pan.get(_dwCh)), "");
+        if (Mix.pan.get(_dwCh) > 0) {
+            _dwS = join("+", _dwS);
+        }
+        tr("Pan: ", "声像: ");
+    }
+    _dwS = join(_tr, _dwS);
+    Daw.tip = _dwS;
+    // The tag sits in the *arrangement*, against the column's edge at the knob's
+    // own height: the header is 144 pixels wide and its name and its "Vol:n
+    // Notes:m" already use every one of them, so a bubble over the knob covers
+    // the very text it was opened to explain. To the right there is nothing but
+    // a clip, and a transient tag may cover that.
+    pteWidth(_dwS, 0.68 * Pte.pz);
+    _dwX0 = Daw.side + 6;
+    _dwX1 = _dwX0 + Pte.w + 12;
+    if (_dwX1 > Daw.laneR - 4) {
+        _dwX1 = Daw.laneR - 4;
+    }
+    _dwY0 = _dwCY - 9;
+    pageFill("#0a1017", _dwX0, _dwY0, _dwX1, _dwY0 + 18);
+    pageRule("#2b3a4a", _dwX0, _dwY0, _dwX1, _dwY0, 1);
+    pageRule("#2b3a4a", _dwX0, _dwY0 + 18, _dwX1, _dwY0 + 18, 1);
+    pageText(_dwS, _dwX0 + 6, _dwY0 + 13, "#cfdcea", 0.68);
+}
+
+// A small square button with one letter in it. Dim, because nothing behind it
+// works yet -- and a lit button that does nothing is worse than an unlit one.
+private void dawBtn(x, s) { // warp
+    pageFill("#1a222c", x, _dwCY - 5, x + 11, _dwCY + 5);
+    pageText(s, x + 3, _dwCY + 3, "#7f93a6", 0.55);
+}
+
+// The rows that fit, from `Daw.rowAt`, and a line under them when the list is
+// longer than the pane -- with the two arrows a reader needs to know it scrolls.
+private void dawTracks() { // warp
+    if (Daw.prepared == 0 || Daw.forNotes != Song.notes) {
+        dawPrepare();
+        Daw.rowAt = 1;
+        dawView();
+    }
+    _dwRow = Daw.rowAt;
+    _dwGuard = 0;
+    while (_dwRow <= Daw.rows && _dwGuard < 64) {
+        _dwGuard += 1;
+        dawRowY(_dwRow);
+        if (_dwY + Daw.rowH > Screen.h - 22) {
+            _dwGuard = 9999;
+        } else {
+            dawTrackRow(_dwRow);
+            _dwRow += 1;
+        }
+    }
+    if (Daw.rows > Daw.fit) {
+        // The two arrows are *drawn*, not typed: the face carries no triangle,
+        // and a character it does not have bakes to a box with an X in it.
+        _dwRow = Daw.rowAt - 1;
+        if (_dwRow > 0) {
+            tr(" Above", " 条在上");
+            pageText(join(_dwRow, _tr), Daw.railW + 8, Screen.h - 28, "#5f7186", 0.65);
+        }
+        _dwRow = Daw.rows - (Daw.rowAt - 1) - Daw.fit;
+        if (_dwRow > 0) {
+            tr(" Below", " 条在下");
+            pageTextRight(join(_dwRow, _tr), _dwSide - 8, Screen.h - 28, "#5f7186", 0.65);
+        }
+    }
+}
+
+// ---- when the screen is worth drawing again --------------------------------
+//
+// A pen layer has no partial erase: a repaint is the whole screen, and this
+// screen is about thirty thousand strokes. Repainting it because a frame went by
+// is what made the arrangement stutter -- a burst of work every frame, an
+// allocation burst with it, and a garbage collection every second or so that
+// stopped everything for a tenth of a second.
+//
+// The arrangement is not an animation. It is a still picture that changes when
+// the transport clock ticks, when the window scrolls a pixel, when a control
+// takes the pointer, or when the file sends a controller that moves a fader. So
+// those -- and not the frame rate -- are what this string is made of. The cursor
+// is a sprite of its own and never waits for it.
+//
+// ---- the toolbar --------------------------------------------------------------
+//
+// The row under the transport: the way back, three menus, and two switches -- the
+// same strip a sequencer puts between its LCD and its ruler. Two of the three
+// menus are honest placeholders (`Edit` and `Functions` do the three things this
+// read-only player *can* do, rather than pretending to edit), and `View` is the
+// same three views the chips at the right offer, which is what makes the chips a
+// shortcut rather than the only way in.
+//
+// The layout is measured once into `Daw.tx`/`Daw.tw` so that the painting and the
+// hit test cannot disagree about where a button is -- the rule the whole file is
+// built on.
+private void dawToolLayout() { // warp
+    if (Daw.tx.length() == 5 && Daw.txLang == Set.lang) {
+        return;
+    }
+    Daw.tx = [];
+    Daw.tw = [];
+    _dwX0 = 8;
+    // The three menus come first now: the way back to the roll is the View
+    // menu's own rows, and a bar whose first button is an arrow spends the
+    // reader's best corner on a duplicate.
+    _dwI = 1;
+    while (_dwI <= 3) {
+        dawToolLabel(_dwI);
+        pteWidth(_dwS, 0.62 * Pte.pz);
+        Daw.tx.add(_dwX0);
+        Daw.tw.add(Pte.w + 22);
+        _dwX0 = _dwX0 + Pte.w + 26;
+        _dwI += 1;
+    }
+    _dwI = 4;
+    while (_dwI <= 5) {
+        Daw.tx.add(_dwX0);
+        Daw.tw.add(20);
+        _dwX0 = _dwX0 + 24;
+        _dwI += 1;
+    }
+    Daw.txLang = Set.lang;
+}
+
+// What a toolbar button says, into `_dwS`.
+private void dawToolLabel(i) { // warp
+    tr("Edit", "编辑");
+    if (i == 2) {
+        tr("Functions", "功能");
+    } elif (i == 3) {
+        tr("View", "视图");
+    }
+    _dwS = _tr;
+}
+
+private void dawToolbar() { // warp
+    dawToolLayout();
+    _dwY0 = 44;
+    _dwCY = _dwY0 + 11;
+    _dwI = 1;
+    while (_dwI <= 3) {
+        _dwT1 = Daw.tx.get(_dwI);
+        _dwT2x = Daw.tw.get(_dwI);
+        _dwM = "#7f93a6";
+        if (Daw.menu == _dwI) {
+            dawRect("#2a3542", _dwT1, _dwCY - 8, _dwT1 + _dwT2x, _dwCY + 8);
+            _dwM = "#ffffff";
+        } elif (Daw.hov == _dwI) {
+            dawRect("#222c38", _dwT1, _dwCY - 8, _dwT1 + _dwT2x, _dwCY + 8);
+            _dwM = "#cfdcea";
+        }
+        dawToolLabel(_dwI);
+        pageText(_dwS, _dwT1 + 6, _dwCY + 4, _dwM, 0.62);
+        pageChevron(_dwT1 + _dwT2x - 15, _dwCY - 2, 1, _dwM);
+        _dwI += 1;
+    }
+    // The two switches. A curve through two dots is Logic's automation, and a
+    // pair of brackets around a line is its snap: both drawn, because the face
+    // has neither glyph.
+    _dwM = "#7f93a6";
+    if (Player.metronome == 1) {
+        _dwM = "#ffb74d";
+    }
+    _dwT1 = Daw.tx.get(4);
+    if (Daw.hov == 5) {
+        _dwM = "#cfdcea";
+        if (Player.metronome == 1) {
+            _dwM = "#ffd479";
+        }
+        dawRect("#222c38", _dwT1, _dwCY - 8, _dwT1 + 20, _dwCY + 8);
+    }
+    // Automation: a dot, a sloped line, a dot.
+    pageRule(_dwM, _dwT1 + 4, _dwCY + 3, _dwT1 + 9, _dwCY - 3, 1.3);
+    pageRule(_dwM, _dwT1 + 9, _dwCY - 3, _dwT1 + 16, _dwCY + 1, 1.3);
+    dawDot(_dwT1 + 4, _dwCY + 3, _dwM, 3);
+    dawDot(_dwT1 + 16, _dwCY + 1, _dwM, 3);
+    _dwM = "#7f93a6";
+    if (Daw.follow == 1) {
+        _dwM = "#4da3ff";
+    }
+    _dwT1 = Daw.tx.get(5);
+    if (Daw.hov == 6) {
+        _dwM = "#cfdcea";
+        if (Daw.follow == 1) {
+            _dwM = "#8cc8ff";
+        }
+        dawRect("#222c38", _dwT1, _dwCY - 8, _dwT1 + 20, _dwCY + 8);
+    }
+    // Scroll in play: the playhead held between two chevrons pressing in on it,
+    // drawn as four short rules because `pageChevron` points up and down and
+    // these point sideways.
+    pageRule(_dwM, _dwT1 + 10, _dwCY - 6, _dwT1 + 10, _dwCY + 6, 1.3);
+    pageRule(_dwM, _dwT1 + 3, _dwCY - 5, _dwT1 + 7, _dwCY, 1.3);
+    pageRule(_dwM, _dwT1 + 7, _dwCY, _dwT1 + 3, _dwCY + 5, 1.3);
+    pageRule(_dwM, _dwT1 + 17, _dwCY - 5, _dwT1 + 13, _dwCY, 1.3);
+    pageRule(_dwM, _dwT1 + 13, _dwCY, _dwT1 + 17, _dwCY + 5, 1.3);
+}
+
+// The menus, drawn over the screen under their button. Three, one at a time.
+private void dawMenuDraw() { // warp
+    if (Daw.menu < 1) {
+        return;
+    }
+    dawToolLayout();
+    _dwT1 = Daw.tx.get(Daw.menu);
+    _dwW = 132;
+    if (_dwT1 + _dwW > Pte.wide - 8) {
+        _dwT1 = Pte.wide - 8 - _dwW;
+    }
+    _dwY0 = Daw.bar + 2;
+    dawMenuCount(Daw.menu);
+    dawRect("#1a222c", _dwT1, _dwY0, _dwT1 + _dwW, _dwY0 + 6 + _dwN * 17);
+    pageRule("#39434f", _dwT1, _dwY0, _dwT1 + _dwW, _dwY0, 1);
+    pageRule("#39434f", _dwT1, _dwY0 + 6 + _dwN * 17, _dwT1 + _dwW, _dwY0 + 6 + _dwN * 17, 1);
+    pageRule("#39434f", _dwT1, _dwY0, _dwT1, _dwY0 + 6 + _dwN * 17, 1);
+    pageRule("#39434f", _dwT1 + _dwW, _dwY0, _dwT1 + _dwW, _dwY0 + 6 + _dwN * 17, 1);
+    _dwI = 1;
+    while (_dwI <= _dwN) {
+        _dwY = _dwY0 + 3 + (_dwI - 1) * 17;
+        if (Daw.menuRow == _dwI) {
+            dawRect("#2a3542", _dwT1 + 1, _dwY, _dwT1 + _dwW - 1, _dwY + 17);
+        }
+        dawMenuItem(Daw.menu, _dwI);
+        // A tick against what is already on, the way a menu says "this one".
+        dawMenuOn(Daw.menu, _dwI);
+        if (_dwM == 1) {
+            pageRule("#4da3ff", _dwT1 + 6, _dwY + 9, _dwT1 + 8, _dwY + 12, 2);
+            pageRule("#4da3ff", _dwT1 + 8, _dwY + 12, _dwT1 + 12, _dwY + 5, 2);
+        }
+        pageText(_dwS, _dwT1 + 18, _dwY + 12.5, "#cfdcea", 0.62);
+        _dwI += 1;
+    }
+}
+
+private void dawMenuCount(kind) { // warp
+    _dwN = 4;
+    if (kind == 2) {
+        _dwN = 3;
+    }
+    if (kind == 3) {
+        _dwN = 3;
+    }
+}
+
+// An item's label into `_dwS`.
+private void dawMenuItem(kind, i) { // warp
+    tr("Event List", "事件列表");
+    if (kind == 1) {
+        if (i == 2) {
+            tr("Zoom In", "放大");
+        } elif (i == 3) {
+            tr("Zoom Out", "缩小");
+        } elif (i == 4) {
+            tr("Reset Zoom", "重置缩放");
+        }
+    } elif (kind == 2) {
+        tr("Metronome", "节拍器");
+        if (i == 2) {
+            tr("Repeat Song", "循环播放");
+        } elif (i == 3) {
+            tr("Panic", "紧急停止");
+        }
+    } else {
+        tr("3D Roll", "3D 卷帘");
+        if (i == 2) {
+            tr("2D Roll", "2D 卷帘");
+        } elif (i == 3) {
+            tr("DAW", "DAW");
+        }
+    }
+    _dwS = _tr;
+}
+
+// 1 when the item is a switch that is already on.
+private void dawMenuOn(kind, i) { // warp
+    _dwM = 0;
+    if (kind == 1 && i == 1 && Daw.events == 1) {
+        _dwM = 1;
+    }
+    if (kind == 2 && i == 1 && Player.metronome == 1) {
+        _dwM = 1;
+    }
+    if (kind == 2 && i == 2 && Set.repeat == 1) {
+        _dwM = 1;
+    }
+    if (kind == 3 && i == 3) {
+        _dwM = 1;
+    }
+}
+
+// Which item is under the pointer, into `Daw.menuRow` (0 none).
+private void dawMenuHit() { // warp
+    Daw.menuRow = 0;
+    if (Daw.menu < 1) {
+        return;
+    }
+    _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    _dwPY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+    _dwT1 = Daw.tx.get(Daw.menu + 1);
+    _dwW = 132;
+    if (_dwT1 + _dwW > Pte.wide - 8) {
+        _dwT1 = Pte.wide - 8 - _dwW;
+    }
+    if (_dwPX < _dwT1 || _dwPX > _dwT1 + _dwW) {
+        return;
+    }
+    _dwY0 = Daw.bar + 2;
+    if (_dwPY < _dwY0 + 3) {
+        return;
+    }
+    _dwI = Operators.math("floor", (_dwPY - _dwY0 - 3) / 17) + 1;
+    dawMenuCount(Daw.menu);
+    if (_dwI >= 1 && _dwI <= _dwN) {
+        Daw.menuRow = _dwI;
+    }
+}
+
+private void dawMenuDo() { // warp
+    _dwN = Daw.menu;
+    _dwI = Daw.menuRow;
+    Daw.menu = 0;
+    Daw.menuRow = 0;
+    if (_dwN < 1 || _dwI < 1) {
+        return;
+    }
+    if (_dwN == 1) {
+        if (_dwI == 1) {
+            Daw.events = 1 - Daw.events;
+        } elif (_dwI == 2) {
+            dawZoomX(Daw.zx + 1);
+        } elif (_dwI == 3) {
+            dawZoomX(Daw.zx - 1);
+        } else {
+            Daw.zx = 1;
+            dawView();
+            Piano.drawn = -1;
+        }
+    } elif (_dwN == 2) {
+        if (_dwI == 1) {
+            if (Player.metronome == 1) {
+                Player.metronome = 0;
+            } else {
+                Player.metronome = 1;
+            }
+        } elif (_dwI == 2) {
+            if (Set.repeat == 1) {
+                Set.repeat = 0;
+            } else {
+                Set.repeat = 1;
+            }
+        } else {
+            Control.broadcast("panic");
+        }
+    } else {
+        dawLeave();
+        Set.view = _dwI - 1;
+    }
+    Piano.drawn = -1;
+    Set.dirty = 1;
+}
+
+// The pointer over the toolbar, and the press that either opens a menu or runs
+// what is in it.
+private void dawToolbarPoll() { // warp
+    Daw.hov = 0;
+    dawToolLayout();
+    _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    _dwPY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+    if (_dwPY >= 44 && _dwPY <= 66) {
+        _dwI = 1;
+        while (_dwI <= 5) {
+            _dwT1 = Daw.tx.get(_dwI);
+            _dwT2x = Daw.tw.get(_dwI);
+            if (_dwPX >= _dwT1 - 3 && _dwPX <= _dwT1 + _dwT2x + 3) {
+                Daw.hov = _dwI;
+            }
+            _dwI += 1;
+        }
+    }
+    dawMenuHit();
+}
+
+// A press, on the toolbar or in an open menu. `1` when it was taken.
+private void dawToolbarClick() { // warp
+    if (Daw.menu > 0) {
+        if (Daw.menuRow > 0) {
+            dawMenuDo();
+            return;
+        }
+        Daw.menu = 0;              // a click anywhere else closes it
+        return;
+    }
+    if (Daw.hov == 0) {
+        return;
+    }
+    if (Daw.hov <= 3) {
+        Daw.menu = Daw.hov;
+        Daw.menuRow = 0;
+    } elif (Daw.hov == 4) {
+        if (Player.metronome == 1) {
+            Player.metronome = 0;
+        } else {
+            Player.metronome = 1;
+        }
+    } else {
+        Daw.follow = 1 - Daw.follow;
+    }
+    Piano.drawn = -1;
+    Set.dirty = 1;
+}
+
+// ---- the LCD ------------------------------------------------------------------
+//
+// The bar-beat-division-tick readout a sequencer prints, in one panel with its
+// tempo, its meter and its key: `001 1 2 060 | 120 | 4/4 | --`.
+//
+// **The sizes are the readout.** A transport that prints four numbers at one
+// size says they are four numbers; a bar is what a reader navigates by, so it is
+// twice the height of the division and the tick, and the beat between them. They
+// share a *baseline*, not a centre, which is what keeps the group reading as one
+// line: 26 pixels for the bar, 18 for the beat, 12 for the division and the
+// tick, and every field starts where the one before it ended.
+//
+// The one thing that is not obvious is the padding. The bar field is as wide as
+// the *song's last bar* -- a hundred and fourteen bars means three digits, so the
+// transport reads 001, 002, ... 114 -- and the zeros that pad it are *dim*, because
+// they are not part of the number. The tick field is padded too, to three digits,
+// and those zeros are *not* dim: a tick really is 060, and dimming its zero would
+// say the zero is not there.
+private void dawLcd() { // warp
+    // The panel sits in the *middle* of the transport, between the play button
+    // and the master fader, and the fields in it read left to right the way a
+    // sequencer's do: the bar, the time code, then the key, the meter and the
+    // tempo. Everything is one line on one baseline -- the sizes say what is
+    // important, not the height.
+    _dwLim = Daw.fL - 10;
+    _dwW = _dwLim - 34;
+    if (_dwW > 246) {
+        _dwW = 246;
+    }
+    if (_dwW < 96) {
+        return;                    // a stage with no room for a readout
+    }
+    _dwL = (34 + _dwLim) / 2 - _dwW / 2;
+    _dwY0 = 2;
+    // The panel: an inset display, outlined rather than filled -- a `pageFill`
+    // here is a pill, and a pill is not a readout.
+    dawRect("#0a0e13", _dwL, _dwY0, _dwL + _dwW, _dwY0 + 40);
+    pageRule("#2b3a4a", _dwL, _dwY0, _dwL + _dwW, _dwY0, 1);
+    pageRule("#2b3a4a", _dwL, _dwY0 + 40, _dwL + _dwW, _dwY0 + 40, 1);
+    pageRule("#2b3a4a", _dwL, _dwY0, _dwL, _dwY0 + 40, 1);
+    pageRule("#2b3a4a", _dwL + _dwW, _dwY0, _dwL + _dwW, _dwY0 + 40, 1);
+
+    // How wide the bar field is: the digits the *last* bar of the song needs.
+    _dwQ = Operators.math("floor", Song.ticks / 64) + 1;
+    _dwPad = 1;
+    if (_dwQ >= 10) {
+        _dwPad = 2;
+    }
+    if (_dwQ >= 100) {
+        _dwPad = 3;
+    }
+    if (_dwQ >= 1000) {
+        _dwPad = 4;
+    }
+    Daw.pad = _dwPad;
+    _dwQ = Operators.round(Tick.tick) % 64;
+    _dwS = join(Operators.math("floor", Operators.round(Tick.tick) / 64) + 1, "");
+
+    // The three sizes, and the one baseline they sit on: 26, 18 and 12 pixels
+    // are 2.36, 1.64 and 1.09 of the face's em. `pageText` takes the baseline,
+    // so the fields align on it and their tops differ by their own height -- the
+    // whole point of the sizes.
+    _dwX1 = _dwY0 + 30;            // the baseline every field shares
+    _dwX0 = _dwL + 8;
+    _dwI = Operators.length(_dwS);
+    while (_dwI < _dwPad) {
+        pteWidth("0", 2.36 * Pte.pz);
+        pageText("0", _dwX0, _dwX1, "#3b4854", 2.36);
+        _dwX0 = _dwX0 + Pte.w;
+        _dwI += 1;
+    }
+    pageText(_dwS, _dwX0, _dwX1, "#eef4fa", 2.36);
+    pteWidth(_dwS, 2.36 * Pte.pz);
+    _dwX0 = _dwX0 + Pte.w + 7;
+
+    // Beat and division, one digit each, then the tick in three.
+    pageText(Operators.math("floor", _dwQ / 16) + 1, _dwX0, _dwX1, "#eef4fa", 1.64);
+    _dwX0 = _dwX0 + 13;
+    pageText(Operators.math("floor", _dwQ % 16 / 4) + 1, _dwX0, _dwX1, "#c6d6e6", 1.09);
+    _dwX0 = _dwX0 + 10;
+    _dwS = join((_dwQ % 4) * 60, "");
+    if (Operators.length(_dwS) < 3) {
+        _dwS = join("0", _dwS);
+    }
+    if (Operators.length(_dwS) < 3) {
+        _dwS = join("0", _dwS);
+    }
+    pageText(_dwS, _dwX0, _dwX1, "#8fa3b6", 1.09);
+    pteWidth(_dwS, 1.09 * Pte.pz);
+    _dwX0 = _dwX0 + Pte.w + 10;
+
+    // The cells after the digits, in the order a transport reads them: the time
+    // code, the key, the meter, the tempo. Each is measured before it is drawn
+    // and dropped if it will not fit, so a narrow stage loses the *end* of the
+    // line instead of drawing a cell over the panel's edge.
+    _dwI = 1;
+    while (_dwI <= 4) {
+        _dwSc = 1.0;
+        _dwInk = "#c6d6e6";
+        if (_dwI == 1) {
+            dawSmpte();
+            _dwSc = 1.09;
+        } elif (_dwI == 2) {
+            _dwS = "--";
+            _dwInk = "#4a5867";
+        } elif (_dwI == 3) {
+            _dwS = "4/4";
+        } else {
+            _dwS = join(Operators.round(Player.midiSpeed * Set.speed / 100), "");
+            _dwInk = "#7ee0a1";
+        }
+        pteWidth(_dwS, _dwSc * Pte.pz);
+        if (_dwX0 + Pte.w <= _dwL + _dwW - 6) {
+            pageRule("#22303d", _dwX0 - 5, _dwY0 + 6, _dwX0 - 5, _dwY0 + 34, 1);
+            pageText(_dwS, _dwX0, _dwX1, _dwInk, _dwSc);
+            _dwX0 = _dwX0 + Pte.w + 10;
+        }
+        _dwI += 1;
+    }
+}
+
+// The score's position as a time code, `0:00:00.00`, into `_dwS`: hours,
+// minutes, seconds and hundredths.
+private void dawSmpte() { // warp
+    _dwSec = Tick.tick * 60 / (16 * Song.tempo);
+    _dwS = join(Operators.math("floor", _dwSec / 3600), ":");
+    dawPad2(Operators.math("floor", _dwSec / 60) % 60);
+    _dwS = join(_dwS, join(_dwS2, ":"));
+    dawPad2(Operators.math("floor", _dwSec) % 60);
+    _dwS = join(_dwS, join(_dwS2, "."));
+    dawPad2(Operators.math("floor", (_dwSec - Operators.math("floor", _dwSec)) * 100));
+    _dwS = join(_dwS, _dwS2);
+}
+
+// A field of a time code, two digits, into `_dwS2`.
+private void dawPad2(v) { // warp
+    _dwS2 = v;
+    if (v < 10) {
+        _dwS2 = join("0", v);
+    }
+}
+
+// The clock is quantised to a tenth of a second: the readout shows hundredths,
+// and a transport that steps a tenth is a transport; a screen repainted sixty
+// times a second to show them is a fan.
+private void dawSig() { // warp
+    // Everything that moves in this screen moves on the *wall clock*, not on
+    // this procedure's call count: the signature is built more than once a
+    // frame -- far more -- so a step per call would open the panel instantly and
+    // empty every meter before a frame was drawn.
+    _dwNow2 = Sensing.timer();
+    _dwStep2 = _dwNow2 - Daw.t2;
+    Daw.t2 = _dwNow2;
+    if (_dwStep2 < 0) {
+        _dwStep2 = 0;
+    }
+    if (_dwStep2 > 0.1) {
+        _dwStep2 = 0.1;               // a stall is not a reason to slam the meters
+    }
+    // The list slides in over a quarter of a second.
+    _dwA = _dwStep2 * 4;
+    if (Daw.events == 1 && Daw.evA < 1) {
+        Daw.evA = Daw.evA + _dwA;
+        if (Daw.evA > 1) {
+            Daw.evA = 1;
+        }
+    }
+    if (Daw.events == 0 && Daw.evA > 0) {
+        Daw.evA = Daw.evA - _dwA;
+        if (Daw.evA < 0) {
+            Daw.evA = 0;
+        }
+    }
+    // The meters: an impulse from the note, and a fall of about half the range a
+    // second. The bar's own number lags the impulse, so a single note is a flash
+    // and a run of notes is a level.
+    _dwA = _dwStep2 * 48;
+    _dwI = 1;
+    while (_dwI <= 16) {
+        _dwV = Mix.lvl.get(_dwI) - _dwA;
+        if (_dwV < 0) {
+            _dwV = 0;
+        }
+        Mix.lvl.set(_dwI, _dwV);
+        _dwV = Mix.lvlD.get(_dwI);
+        if (_dwV > Mix.lvl.get(_dwI)) {
+            _dwV = _dwV - _dwA * 1.3;
+            if (_dwV < Mix.lvl.get(_dwI)) {
+                _dwV = Mix.lvl.get(_dwI);
+            }
+            Mix.lvlD.set(_dwI, _dwV);
+        }
+        _dwI += 1;
+    }
+    _dwS4 = join(Operators.round(Daw.evA * 20), "|");
+    _dwI = 1;
+    while (_dwI <= 16) {
+        _dwS4 = join(_dwS4, join(Operators.round(Mix.lvlD.get(_dwI)), " "));
+        _dwI += 1;
+    }
+    _dwS4 = join(_dwS4, join(Daw.evCh, "|"));
+    _dwS4 = join(_dwS4, join(Operators.math("floor", Tick.tick * 600 / (16 * Song.tempo)), "|"));
+    if (Daw.viewSpan < 1) {
+        _dwS4 = join(_dwS4, "0|");
+    } else {
+        _dwS4 = join(_dwS4, join(Operators.round(Daw.viewAt / Daw.viewSpan * 4000), "|"));
+    }
+    _dwS4 = join(_dwS4, join(Operators.round(Daw.viewSpan), "|"));
+    _dwS4 = join(_dwS4, join(Daw.rowAt, "|"));
+    _dwS4 = join(_dwS4, join(Daw.rowH, "|"));
+    _dwS4 = join(_dwS4, join(Daw.fit, "|"));
+    _dwS4 = join(_dwS4, join(Daw.mkN, "|"));
+    _dwS4 = join(_dwS4, join(Daw.rows, "|"));
+    _dwS4 = join(_dwS4, join(Daw.events, "|"));
+    _dwS4 = join(_dwS4, join(Daw.pane, "|"));
+    _dwS4 = join(_dwS4, join(Daw.help, "|"));
+    _dwS4 = join(_dwS4, join(Daw.zBox, "|"));
+    _dwS4 = join(_dwS4, join(Daw.tip, "|"));
+    // Which knob the pointer is on, and the values its tooltip prints: a knob
+    // resting under the pointer has to *appear*, and a number that only updated
+    // when something else asked for a repaint would sit there stale.
+    _dwS4 = join(_dwS4, join(Daw.hovRow, "|"));
+    _dwS4 = join(_dwS4, join(Daw.hovKind, "|"));
+    // The toolbar: which button rests under the pointer, which menu is open, and
+    // which row of it is lit.
+    _dwS4 = join(_dwS4, join(Daw.hov, "|"));
+    _dwS4 = join(_dwS4, join(Daw.menu, "|"));
+    _dwS4 = join(_dwS4, join(Daw.menuRow, "|"));
+    _dwS4 = join(_dwS4, join(Daw.follow, "|"));
+    _dwS4 = join(_dwS4, join(Player.metronome, "|"));
+    _dwS4 = join(_dwS4, join(Daw.rail, "|"));
+    _dwS4 = join(_dwS4, join(Daw.down, "|"));
+    // The dialog's entrance and its exit are numbers on the wall clock, so a
+    // modal that is still arriving has to keep being drawn.
+    _dwS4 = join(_dwS4, join(Operators.round(Daw.anim * 20), "|"));
+    _dwS4 = join(_dwS4, join(Operators.round(Daw.bye * 20), "|"));
+    // The pointer itself: the row under it is lit by a hit test taken while
+    // drawing, and a highlight that waits for the next tick is a highlight that
+    // arrives after the pointer has left.
+    _dwS4 = join(_dwS4, join(Operators.round(Sensing.mouseX), "|"));
+    _dwS4 = join(_dwS4, join(Operators.round(Sensing.mouseY), "|"));
+    // A page over the DAW is the page branch's business, but coming back from one
+    // has to give the DAW its screen again.
+    _dwS4 = join(_dwS4, join(Set.open, "|"));
+    _dwS4 = join(_dwS4, join(Home.open, "|"));
+    _dwS4 = join(_dwS4, join(Mix.epoch, "|"));
+    _dwS4 = join(_dwS4, join(Song.notes, "|"));
+    _dwS4 = join(_dwS4, join(Set.speed, "|"));
+    _dwSig = _dwS4;
+}
+
+// ---- the DAW's screen -------------------------------------------------------
+//
+// First drawing: the transport bar and the three regions, outlined. The regions
+// are placeholders until their own step -- TRACKS, the SONG MAP and the PIANO
+// ROLL each get their own pass, because each one is a real drawing rather than a
+// rectangle with a label, and the point of doing them one at a time is that the
+// picture can be looked at between them.
+private void dawScene() { // warp
+    pageLayout();
+    // The tracks column is a share of the stage, not a constant: at the design
+    // size 196 is a third of the window, and on a stage that is showing the
+    // event list as well it was the reason the arrangement had nowhere to go.
+    _dwSide = Pte.wide * 0.30;
+    if (Daw.events == 1) {
+        // The header column is the one panel that can afford to lose a few
+        // pixels: "Ch 12" and a fader are still readable at a hundred and twenty,
+        // and the arrangement is what a reader opened the list to look *at*.
+        _dwSide = Pte.wide * 0.24;
+    }
+    _dwCap = 196;
+    if (Set.lang == 1) {
+        // 音量:75 音符:270 is four Han characters and five digits where the
+        // English is nine Latin ones: the column is a fifth wider when the
+        // interface is Chinese, or the numbers run into the channel's name. The
+        // *cap* moves with it -- raising it for both languages made the English
+        // tracks column a fifth wider than the screen it was designed for.
+        _dwSide = Pte.wide * 0.36;
+        _dwCap = 232;
+    }
+    if (_dwSide < 120) {
+        _dwSide = 120;
+    }
+    if (_dwSide > _dwCap) {
+        _dwSide = _dwCap;
+    }
+    // Forty-four pixels of transport and twenty-two of toolbar: the two rows a
+    // sequencer puts above the ruler, and the reason `Daw.bar` is not a constant.
+    _dwBar = 66;
+    // Published for the playhead, which draws on a layer of its own and cannot
+    // read this sprite's scratch: the same numbers, one owner.
+    Daw.side = _dwSide;
+    Daw.bar = _dwBar;
+    // The pane's geometry: the lane's right edge, the window of ticks, the
+    // height of a track. Everything below draws from these and nothing recomputes
+    // them, which is what keeps a click and a picture in the same place.
+    dawView();
+    // The master fader's box, where the view switch used to be: it steps back
+    // from the zoom sliders' own box -- which `dawView` has just measured -- and
+    // the LCD keeps clear of its left edge.
+    Daw.fL = Daw.zX0 - 140;
+    Daw.fR = Daw.zX0 - 20;
+    // **Lines, not fills.** A pen layer has no partial update, so every frame is
+    // the whole screen again -- and a filled panel is drawn as bands of thick
+    // strokes, each of which the renderer turns into a row of stamps. The paper
+    // is already #101418, a shade off the chrome, so the DAW is drawn *on* it.
+    pageFill("#1b2027", 0, 0, Pte.wide, _dwBar);
+    pageRule("#2e3844", 0, _dwBar, Pte.wide, _dwBar, 1);
+    // ... and the line between the transport and the toolbar, in the bar's own
+    // darkest shade: two rows of chrome without a rule between them read as one
+    // row with a stray button in it.
+    pageRule("#141a21", 0, 44, Pte.wide, 44, 1);
+    dawTransport();
+    dawToolbar();
+    // The rail's own edge, the column the headers live in, and the caption.
+    pageRule("#232a33", Daw.railW, _dwBar, Daw.railW, Screen.h, 1);
+    dawRail();
+    if (Daw.pane == 1) {
+        pageRule("#232a33", _dwSide, _dwBar, _dwSide, Screen.h, 1);
+        tr("Tracks", "轨道");
+        pageText(_tr, Daw.railW + 6, _dwBar + 17, "#5f7186", 0.75);
+        tr("Arrangement", "编曲");
+        pageText(_tr, _dwSide + 8, _dwBar + 17, "#5f7186", 0.75);
+    }
+    if (Daw.pane == 0) {
+        // The panel has the room; nothing of the arrangement is drawn under it.
+        dawEventList();
+        dawZoomTip();
+        dawFooter();
+        if (Daw.help == 1) {
+            dawHelp();
+        }
+        dawTip();
+        return;
+    }
+    // Both panels read `Daw.rowOf`, `Daw.rows` and `Note.chan`/`Note.vel`, and the
+    // list is drawn on a stage where the tracks are not (`Daw.pane` 0) -- so the
+    // preparation happens here rather than inside `dawTracks`, where the event
+    // list's Val column used to be a column of zeros on a narrow stage.
+    if (Daw.prepared == 0 || Daw.forNotes != Song.notes) {
+        dawPrepare();
+        Daw.rowAt = 1;
+        dawView();
+    }
+    if (Song.notes < 1) {
+        tr("This song has no notes to show.", "这首歌没有可显示的音符。");
+        pageText(_tr, _dwSide + 8, _dwBar + 48, "#4a5867", 0.9);
+    } else {
+        dawRuler();
+        dawTracks();
+        // The notes of the window, over the clips they belong to, and the
+        // playhead over everything: a still picture of a song is not what an
+        // arrange window looks like.
+        dawMarks();
+        dawDrawMarks();
+    }
+    if (Daw.pane == 1) {
+        dawKnobTip();
+    }
+    dawEventList();
+    // The playing cursor is not here: it is `playhead.jsw`, on a layer above
+    // this one, because a cursor that arrives with a forty-thousand-stroke
+    // repaint arrives ten times a second and reads as a stutter.
+    dawZoomTip();
+    dawFooter();
+    if (Daw.help == 1) {
+        dawHelp();
+    }
+    // An open menu is over everything -- it is modal over the picture and over the
+    // event list -- and the rail's tooltip is the only thing that goes over it.
+    dawMenuDraw();
+    // The tip is last: it is over the chrome it names.
+    dawTip();
+}
+
+// The two lines along the bottom of the screen: what this mode does not do yet,
+// and what it costs. Beside the rail rather than under the clips, so the panel
+// can own the rest of the row.
+private void dawFooter() { // warp
+    // The song's own length, in the score's time -- the transport is the LCD now,
+    // and a reader still wants to know how long the file runs.
+    clockText(Song.ticks * 60 / (16 * Song.tempo));
+    // The credit, in the same face as the rest of the chrome: a copyright line
+    // is text, and a costume would have to be rebaked every time the year or
+    // the wording changed.
+    _dwS = join("(C) 2025 lqx211  \u00b7  All Rights ^Reserved", join("   ", join(_ht, " total")));
+    pageText(_dwS, Daw.railW + 6, Screen.h - 8, "#3f4b58", 0.7);
+    // The DAW's own numbers, at the right end of the footer. `Piano.fps` is the
+    // whole mode's repaint rate -- one pen layer, one number -- and `Player.nps`
+    // / `Player.voices` are the notes heard and the voices sounding, the same
+    // pair the 3D HUD shows.
+    _dwS = join("^FPS:", join(Piano.fps, join("  ^NPS:", join(Player.nps, join("  ^Polyphony:", join(Player.voices, ""))))));
+    pageTextRight(_dwS, Pte.wide - 10, Screen.h - 8, "#3f4b58", 0.7);
+}
+
+// The keys, in one panel, for the reader who pressed the question mark. It
+// arrives the way the dialog does -- the screen dims, the card rises into place
+// -- because a card that appears at full contrast over a full-contrast screen is
+// the same jolt, and one player should not have two kinds of modal.
+private void dawHelp() { // warp
+    _dwW = 300;
+    _dwH = 178;
+    _dwX0 = (Pte.wide - _dwW) / 2;
+    _dwY0 = (Screen.h - _dwH) / 2;
+    dawEase(Daw.anim);
+    _dwY0 = _dwY0 + (1 - _dwE) * -26;
+    _dwA = 80 * (1 - Daw.anim * 2.4);
+    if (_dwA < 0) {
+        _dwA = 0;
+    }
+    _dwDimA = 100 - 47 * (Daw.anim * 2.6);
+    if (_dwDimA < 53) {
+        _dwDimA = 53;
+    }
+    dawDim();
+    pageAlpha(_dwA);
+    pageFill("#0a0d12", _dwX0 + 4, _dwY0 + 10, _dwX0 + _dwW + 6, _dwY0 + _dwH + 12);
+    pageFill("#111820", _dwX0, _dwY0, _dwX0 + _dwW, _dwY0 + _dwH);
+    pageRule("#2b3a4a", _dwX0, _dwY0, _dwX0 + _dwW, _dwY0, 1);
+    pageRule("#2b3a4a", _dwX0, _dwY0 + _dwH, _dwX0 + _dwW, _dwY0 + _dwH, 1);
+    pageText("^DAW mode", _dwX0 + 14, _dwY0 + 24, "#e6edf5", 1.0);
+    pageText("|V  leave, and back to ^3D", _dwX0 + 14, _dwY0 + 46, "#9db2c6", 0.8);
+    pageText("|S  settings page over it", _dwX0 + 14, _dwY0 + 62, "#9db2c6", 0.8);
+    pageText("|L  event list on the right", _dwX0 + 14, _dwY0 + 78, "#9db2c6", 0.8);
+    tr("|Space  hold or release", "|空格  按住或松开");
+    pageText(_tr, _dwX0 + 14, _dwY0 + 94, "#9db2c6", 0.8);
+    tr("|P  panic   |Q  quit", "|P  紧急停止    |Q  退出");
+    pageText(_tr, _dwX0 + 14, _dwY0 + 110, "#9db2c6", 0.8);
+    tr("= -  zoom in / out   ] [  track height", "= -  放大缩小   ] [  轨道高度");
+    tr("|N |P  next or previous channel", "|N |P  下一条或上一条通道");
+    pageText(_tr, _dwX0 + 14, _dwY0 + 126, "#9db2c6", 0.8);
+    tr("Drag the pane to scroll   drag the sliders", "拖动窗格可滚动   拖动滑块");
+    pageText(_tr, _dwX0 + 14, _dwY0 + 142, "#4a5867", 0.72);
+    pageRule("#2b3a4a", _dwX0 + 8, _dwY0 + _dwH - 18, _dwX0 + _dwW - 8, _dwY0 + _dwH - 18, 1);
+    tr("Click or press any key to close", "点击或按任意键关闭");
+    pageText(_tr, _dwX0 + 14, _dwY0 + _dwH - 5, "#4a5867", 0.7);
+    pageAlpha(0);
+}
+
+// The bar across the top: the same transport the HUD shows, laid out the way a
+// sequencer writes it, and the view switch on the right so a pointer can get
+// back out without knowing a key.
+private void dawTransport() { // warp
+    // Columns, not additions of each other's widths: a string written at a
+    // guessed x lands on top of the one before it the first time a tempo is
+    // three digits. Every column here starts where the previous one ends at the
+    // widest value it can hold.
+    dawPlayGlyph(14, 22);
+    // The clock used to live here. It is the LCD's job now -- a transport prints
+    // *one* position, and two of them side by side are two numbers to compare
+    // instead of one to read -- so the song's own length moved to the footer
+    // (`dawFooter`), where it belongs as a fact about the file.
+    // The LCD: position, meter, tempo and key in one panel, the way a sequencer
+    // prints them -- it replaced four separate labels, and the four were what a
+    // reader had to add up to answer "where am I".
+    dawLcd();
+
+    // What it costs, because the warning promised it would matter -- at ten
+    // frames a second a number climbing to sixty would be a lie, so this is what
+    // the project actually measures.
+    // How much of the song the pane is showing, beside the sliders: a zoom with
+    // no number is a knob a reader cannot read.
+    pageTextRight(join("~x", Daw.zx), Daw.zX0 - 22, 40, "#4a5867", 0.55);
+    // The zoom sliders, at the right end of the bar: the horizontal one on top,
+    // the vertical one under it. This is the arrangement's lens, and it is here
+    // rather than in a menu because it is the control a reader reaches for while
+    // looking at the picture.
+    dawZoomDraw();
+    dawMaster();
+}
+
+// The master fader, where the view switch used to be.
+//
+// A mix ends at one fader, and this is it: the level everything else is played
+// through, with the meter of the *sum* of the parts above it -- four channels at
+// full is the top of that bar, because a summing bus is what the master is a
+// level of. The view switch that used to live here was three buttons for
+// something a menu already does; the one control a reader reaches for while
+// listening was the thing missing.
+//
+// The number is dB, not per cent. `Mix.master` stays the gain in Scratch's own
+// units -- the settings page's VOLUME is the same number -- and 20*log10 of it
+// is what a mix engineer reads: 0 dB at the top of the slider, -60 at the
+// bottom.
+private void dawMaster() { // warp
+    _dwW = Daw.fR - Daw.fL;
+    if (_dwW < 70) {
+        return;
+    }
+    _dwV = Mix.master;
+    if (_dwV < 0.1) {
+        _dwV = 0.1;
+    }
+    _dwV = 20 * Operators.math("log", _dwV / 100);
+    if (_dwV > 6) {
+        _dwV = 6;
+    }
+    if (_dwV < -60) {
+        _dwV = -60;
+    }
+    // Two numbers, one above the other: the gain as a percentage, which is what
+    // every other fader in the strip says, and the level in dB, which is what a
+    // mix is set in. They are the same number twice, and that is the point -- the
+    // settings page's VOLUME and this slider cannot disagree, because there is
+    // only one value and both of these read it.
+    _dwS = join(Operators.round(Mix.master * 10) / 10, "%");
+    pageText(_dwS, Daw.fL, 15, "#8fa3b6", 0.5);
+    _dwS = join(Operators.round(_dwV * 10) / 10, " dB");
+    if (_dwV >= 0) {
+        _dwS = join("+", _dwS);
+    }
+    pageText(_dwS, Daw.fL, 31, "#c6d6e6", 0.62);
+    _dwX0 = Daw.fL + 46;
+    _dwX1 = Daw.fR;
+    // The meter: the parts summed. A part that is silent contributes nothing, so
+    // a song playing one line shows one line's level.
+    _dwA = 0;
+    _dwI = 1;
+    while (_dwI <= 16) {
+        _dwA = _dwA + Mix.lvlD.get(_dwI);
+        _dwI += 1;
+    }
+    _dwA = _dwA / 4;
+    if (_dwA > 127) {
+        _dwA = 127;
+    }
+    pageRule("#1a222c", _dwX0, 13, _dwX1, 13, 5);
+    if (_dwA > 1) {
+        _dwM = "#4ade80";
+        if (_dwA >= 111) {
+            _dwM = "#f5c451";
+        }
+        if (_dwA >= 122) {
+            _dwM = "#ef5350";
+        }
+        pageRule(_dwM, _dwX0, 13, _dwX0 + (_dwX1 - _dwX0) * _dwA / 127, 13, 5);
+    }
+    // The fader under it: a track and a handle at the gain. No lock on this one:
+    // nothing else writes it, so there is nothing to lock out.
+    pageRule("#22303d", _dwX0, 27, _dwX1, 27, 2);
+    _dwT0 = _dwX0 + (_dwX1 - _dwX0) * (_dwV + 60) / 66;
+    pageRule("#dbe6f1", _dwT0, 21, _dwT0, 33, 2.4);
+}
+
+// Whether the pointer is on the master fader, into `Daw.mHov`. The box is
+// `dawScene`'s, taken from the two edges the drawing uses.
+private void dawMasterHit() { // warp
+    Daw.mHov = 0;
+    pageLayout();
+    _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    _dwPY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+    if (_dwPX >= Daw.fL && _dwPX <= Daw.fR && _dwPY >= 8 && _dwPY <= 36) {
+        Daw.mHov = 1;
+    }
+}
+
+// Playing or held. A triangle and two bars, drawn: the face has no glyph for
+// either -- `▲` and `▶` are not in it and bake to a box with an X in it, which
+// is what the first version of this bar showed.
+private void dawPlayGlyph(x, cy) { // warp
+    _dwInk = "#7ee0a1";
+    if (Tick.paused == 1) {
+        pageRule(_dwInk, x + 1, cy - 5, x + 1, cy + 5, 3);
+        pageRule(_dwInk, x + 6, cy - 5, x + 6, cy + 5, 3);
+    } else {
+        // A staircase triangle: three columns, each shorter than the one before.
+        pageRule(_dwInk, x + 1, cy - 5, x + 1, cy + 5, 3);
+        pageRule(_dwInk, x + 4, cy - 3, x + 4, cy + 3, 3);
+        pageRule(_dwInk, x + 7, cy - 1, x + 7, cy + 1, 3);
+    }
+}
+
+// The DAW's own keys: V leaves, S opens the page over it. The three views share
+// one cycle, so the way out is the way in -- and the View menu does the same job
+// for a pointer.
+private void dawKeys() { // warp
+    // The keys card's own entrance. `dawAnimStep` is the dialog's too; here it
+    // only ever runs the entrance, because `bye` is only ever set by an answer.
+    dawAnimStep();
+    if (Daw.help == 1 && Daw.anim < 1) {
+        // The card is still rising: a key pressed now would close a card the
+        // reader has not read yet.
+        return;
+    }
+    dawMasterHit();
+    // The toolbar's hover and an open menu's row, then the knobs' -- all three
+    // are things a *resting* pointer changes, and all three are in the signature.
+    dawToolbarPoll();
+    // The knobs' hover first: it is the one thing on this screen that answers a
+    // pointer merely resting on it, and the tooltip is the value.
+    dawKnobHit();
+    // The rail's hover next, because it is the other part that answers a resting
+    // pointer -- and `Daw.rail` is what the click below dispatches on.
+    dawRailHit();
+    dawZoomHit();
+    _dwDown = 0;
+    if (Sensing.mouseDown()) {
+        _dwDown = 1;
+    }
+    if (Daw.help == 1 && _dwDown == 1 && Daw.down == 0) {
+        // Any click closes the keys panel: it is a note, not a dialog.
+        Daw.help = 0;
+        Daw.anim = 1;
+        Daw.down = 1;
+        Piano.drawn = -1;
+        return;
+    }
+    // A held knob is a vertical drag, and both knobs take it: up is sharper,
+    // down is flatter, and both are full-scale over sixty pixels -- a hundred
+    // pan units, and MIDI's sixteen thousand pitch steps. Two knobs with two
+    // gestures would be a trap, and the round shape is what lets a pointer tell
+    // them apart without a label.
+    if (Daw.knobRow > 0) {
+        if (_dwDown == 0) {
+            // A press that let go without moving is a *click on the knob*, and a
+            // knob's click is its lock -- the gesture a trackball and a touch
+            // screen both understand, and the only one left once the knob is the
+            // whole of a twelve-pixel disc.
+            if (Daw.knobMoved == 0) {
+                dawLock(Daw.rowCh.get(Daw.knobRow), Daw.knobKind);
+            }
+            Daw.knobRow = 0;
+            Daw.knobKind = 0;
+        } else {
+            pageLayout();
+            _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+            _dwPY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+            _dwCh = Daw.rowCh.get(Daw.knobRow);
+            if (Daw.knobKind == 3) {
+                // The fader is the one control dragged *sideways*, because that
+                // is the way its travel points. Its handle follows the pointer's
+                // own x over the trough, so the level under the cursor is the
+                // level it sets; a geared drag read as the fader lagging behind.
+                //
+                // The move has to happen first: a press that never moves is the
+                // *lock* gesture (`dawLock` on release), and jumping the level
+                // on that press would make a click both mute the file and move
+                // the fader.
+                if (abs(_dwPX - Daw.knobX0) > 2 || abs(Daw.knobY - _dwPY) > 2) {
+                    Daw.knobMoved = 1;
+                }
+                if (Daw.knobMoved == 1) {
+                    _dwT0 = Daw.railW + 46;
+                    _dwT1 = Daw.side - 38;
+                    dawVol(_dwCh, (_dwPX - _dwT0) * 127 / (_dwT1 - _dwT0));
+                }
+            } elif (Daw.knobKind == 1) {
+                dawPan(_dwCh, Daw.knob0 + (Daw.knobY - _dwPY) * 127 / 60);
+                if (abs(Daw.knobY - _dwPY) > 2) {
+                    Daw.knobMoved = 1;
+                }
+            } else {
+                dawPitch(_dwCh, Daw.knob0 + (Daw.knobY - _dwPY) * 8192 / 60);
+                if (abs(Daw.knobY - _dwPY) > 2) {
+                    Daw.knobMoved = 1;
+                }
+            }
+            Daw.down = 1;
+            return;
+        }
+    }
+    // The master fader: sideways like a channel fader, but *geared* -- a quarter
+    // of the pointer's travel, because the whole range is sixty-six decibels and
+    // the top of a mix is set in halves. A pointer that kept up one to one would
+    // cross the whole useful range in ten pixels.
+    if (Daw.mDrag > 0) {
+        if (_dwDown == 0) {
+            Daw.mDrag = 0;
+        } else {
+            pageLayout();
+            _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+            _dwV = 20 * Operators.math("log", (Daw.knob0 + 0.1) / 100);
+            _dwV = _dwV + (_dwPX - Daw.mX0) * 66 * 0.25 / (Daw.fR - Daw.fL);
+            if (_dwV > 6) {
+                _dwV = 6;
+            }
+            if (_dwV < -60) {
+                _dwV = -60;
+            }
+            Mix.master = 100 * Operators.math("10 ^", _dwV / 20);
+            Mix.epoch += 1;
+            Piano.drawn = -1;
+            Daw.down = 1;
+            return;
+        }
+    }
+    // A held slider *is* the drag: the knob follows the pointer while the button
+    // is down, which is what a slider is for. Its press is taken here as well,
+    // so the first frame of a drag moves it instead of waiting for a release.
+    if (Daw.zDrag > 0) {
+        if (_dwDown == 0) {
+            Daw.zDrag = 0;
+        } else {
+            dawZoomFrac(Daw.zDrag);
+            if (Daw.zDrag == 1) {
+                dawZoomX(_dwV);
+            } else {
+                dawZoomY(_dwV);
+            }
+            Daw.down = 1;
+            return;
+        }
+    }
+    // The pane drags: sideways moves the window, and a drag in the header column
+    // scrolls the rows. Both are one gesture each, begun on the press.
+    if (Daw.panX >= 0) {
+        if (_dwDown == 0) {
+            Daw.panX = -1;
+        } else {
+            pageLayout();
+            _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+            // The pane follows the pointer: dragging the picture to the right
+            // walks back through the song, which is the direction a hand
+            // expects when it drags a sheet of paper.
+            Daw.viewAt = Daw.panAt - (_dwPX - Daw.panX) * Daw.viewSpan / (Daw.laneR - _dwSide - 8);
+            dawView();
+            Piano.drawn = -1;
+            Daw.down = 1;
+            return;
+        }
+    }
+    if (Daw.rowPan >= 0) {
+        if (_dwDown == 0) {
+            Daw.rowPan = -1;
+        } else {
+            pageLayout();
+            _dwPY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+            // Same rule, vertically: a drag down shows the rows above.
+            Daw.rowAt = Daw.rowPan0 - Operators.round((_dwPY - Daw.rowPan) / Daw.rowH);
+            dawView();
+            Piano.drawn = -1;
+            Daw.down = 1;
+            return;
+        }
+    }
+    if (_dwDown == 1 && Daw.down == 0) {
+        Daw.down = 1;
+        // The toolbar and any menu it has opened come first: the toolbar is over
+        // the rail, and a menu is modal over the picture -- and the press handler
+        // below ends in an unconditional return, so a press that reaches it is a
+        // press nothing else wanted.
+        if (Daw.menu > 0 || (Daw.hov > 0 && Daw.help == 0)) {
+            dawToolbarClick();
+            return;
+        }
+        if (Daw.rail > 0) {
+            dawRailClick();
+            return;
+        }
+        // A press on a knob begins a drag, and takes the gesture: no pane scroll,
+        // no row scroll, no click on whatever is underneath.
+        dawKnobHit();
+        if (Daw.hovRow > 0 && Daw.hovKind > 0) {
+            Daw.knobRow = Daw.hovRow;
+            Daw.knobKind = Daw.hovKind;
+            pageLayout();
+            Daw.knobY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+            Daw.knob0 = Mix.pitch.get(Daw.rowCh.get(Daw.knobRow)) + 0;
+            Daw.knobMoved = 0;
+            Daw.knobX0 = Sensing.mouseX / Pte.k + Pte.wide / 2;
+            if (Daw.knobKind == 1) {
+                Daw.knob0 = Mix.pan.get(Daw.rowCh.get(Daw.knobRow)) + 0;
+            }
+            if (Daw.knobKind == 3) {
+                Daw.knob0 = Mix.vol.get(Daw.rowCh.get(Daw.knobRow)) + 0;
+            }
+            return;
+        }
+        if (Daw.rail == 0 && Daw.zBox > 0) {
+            // The slider's own press: jump the knob there, and keep it held so a
+            // drag is the same gesture as a click.
+            Daw.zDrag = Daw.zBox;
+            dawZoomFrac(Daw.zBox);
+            if (Daw.zBox == 1) {
+                dawZoomX(_dwV);
+            } else {
+                dawZoomY(_dwV);
+            }
+            return;
+        }
+        if (Daw.mHov == 1) {
+            // A press takes the fader and nothing else: the handle follows the
+            // pointer's *movement* from here, geared, so a click on the slider's
+            // far end is not a jump to it.
+            Daw.mDrag = 1;
+            Daw.knob0 = Mix.master + 0;
+            Daw.mX0 = Sensing.mouseX / Pte.k + Pte.wide / 2;
+            return;
+        }
+        // A press in the arrangement pans it; one in the header column scrolls
+        // the rows. Neither is a click yet -- only a drag is.
+        pageLayout();
+        _dwPX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+        _dwPY = Screen.h / 2 - Sensing.mouseY / Pte.k;
+        if (_dwPY > _dwBar + 22 && _dwPX > Daw.railW && _dwPX < _dwSide) {
+            Daw.rowPan = _dwPY;
+            Daw.rowPan0 = Daw.rowAt;
+        } elif (_dwPY > _dwBar + 22 && _dwPX >= _dwSide && _dwPX <= Daw.laneR) {
+            Daw.panX = _dwPX;
+            Daw.panAt = Daw.viewAt;
+            // Dragging the picture says where the window belongs, so it takes
+            // the playhead's hand off it: scroll in play is off from the first
+            // pixel of the drag.
+            Daw.follow = 0;
+        }
+        return;
+    }
+    Daw.down = _dwDown;
+    _dwK = "";
+    if (Sensing.keyPressed("v")) {
+        _dwK = "v";
+    } elif (Sensing.keyPressed("s")) {
+        _dwK = "s";
+    } elif (Sensing.keyPressed("l")) {
+        _dwK = "l";
+    } elif (Sensing.keyPressed("-")) {
+        _dwK = "-";
+    } elif (Sensing.keyPressed("=")) {
+        _dwK = "=";
+    } elif (Sensing.keyPressed("[")) {
+        _dwK = "[";
+    } elif (Sensing.keyPressed("]")) {
+        _dwK = "]";
+    } elif (Sensing.keyPressed("n")) {
+        _dwK = "n";
+    } elif (Sensing.keyPressed("p")) {
+        _dwK = "p";
+    } elif (Sensing.keyPressed("q")) {
+        _dwK = "q";
+    } elif (Sensing.keyPressed("escape")) {
+        _dwK = "esc";
+    }
+    if (_dwK == Set.held) {
+        return;
+    }
+    Set.held = _dwK;
+    if (_dwK == "") {
+        return;
+    }
+    if (Daw.help == 1 && _dwK != "l") {
+        Daw.help = 0;
+        Daw.anim = 1;
+        Piano.drawn = -1;
+        return;
+    }
+    // Escape closes a menu before it means anything else: a menu is the last
+    // thing opened and the first thing dismissed.
+    if (Daw.menu > 0) {
+        Daw.menu = 0;
+        Daw.menuRow = 0;
+        Piano.drawn = -1;
+        return;
+    }
+    if (_dwK == "q") {
+        // A quit is the one thing here that cannot be undone, so it asks. The
+        // dialog is the same one the way *in* uses -- `Daw.ask` is what tells its
+        // Yes which of the two questions it is answering.
+        dawAskQuit();
+        return;
+    }
+    if (_dwK == "v" || _dwK == "esc") {
+        dawLeave();
+    } elif (_dwK == "s") {
+        settingsOpen();
+    } elif (_dwK == "l") {
+        Daw.events = 1 - Daw.events;
+        Piano.drawn = -1;
+    } elif (_dwK == "-") {
+        dawZoomX(Daw.zx - 1);
+    } elif (_dwK == "=") {
+        dawZoomX(Daw.zx + 1);
+    } elif (_dwK == "[") {
+        dawZoomY(Daw.zy - 1);
+    } elif (_dwK == "]") {
+        dawZoomY(Daw.zy + 1);
+    } elif (_dwK == "n" || _dwK == "p") {
+        // The event list's channel: N is the next part and P the previous one,
+        // and it wraps, because a part is chosen by looking at it. Letters, not
+        // punctuation: `key pressed?` matches a letter on every VM, and a comma
+        // is a menu item some of them do not carry.
+        if (_dwK == "n") {
+            dawChStep(1);
+        } else {
+            dawChStep(-1);
+        }
+        Piano.drawn = -1;
+    }
+}
+

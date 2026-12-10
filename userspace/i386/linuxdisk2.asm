@@ -328,21 +328,43 @@ load_sectors:
         jnz     disk_failed32
         jmp     .wait
 .ready:
+        ; ---- one sector per DRQ, not one `rep insw` for the whole batch.
+        ;
+        ; A drive raises DRQ when it has a sector in the FIFO and drops it when
+        ; the sector has been read; the next sector's DRQ comes after the drive
+        ; has fetched it. Reading 256 * BAT words without looking is reading
+        ; past the end of the first sector, and what comes back is the last word
+        ; over and over -- QEMU does exactly that, and the kernel arrived as one
+        ; good sector followed by thirty-one copies of its last word. The boot
+        ; GDT lives 0x13000 below the end of the image, which is inside one of
+        ; those batches: the limit read 0xC0E2 instead of 0x1F, `mov ds, 0x18`
+        ; loaded a garbage descriptor, and the machine triple faulted at
+        ; 0x100025.
+        ;
+        ; The batch is still one ATA command -- the five port writes are paid
+        ; once every thirty-two sectors -- but the data is read the way the
+        ; drive hands it over.
+.read_sector:
+        mov     dx, 0x1F7
+.poll:
+        in      al, dx
+        test    al, 0x08               ; DRQ: this sector is in the fifo
+        jnz     .drain
+        test    al, 0x01               ; ERR: it never will be
+        jnz     disk_failed32
+        jmp     .poll
+.drain:
         mov     dx, ATA_CMD
-        mov     ebx, [ATABAT]
-        shl     ebx, 8                 ; words in a batch: 256 a sector
-        mov     ecx, ebx
+        mov     ecx, 256               ; words in one sector
         ; `rep insw`: the element is a word (the 66 prefix) and the address is
         ; still EDI, because a string instruction's address size comes from the
-        ; 67 prefix and not from the operand size. It is also the difference
-        ; between a step per sector and a step per word -- thirty thousand
-        ; sectors is thirty thousand instructions, not thirty million.
+        ; 67 prefix and not from the operand size.
         rep     insw
-        mov     ebx, [ATABAT]
-        add     [ATALBA], ebx          ; the lba counts sectors
-        shl     ebx, 9                 ; the destination counts bytes
-        add     [ATADST], ebx
-        sub     ebp, ebx
+        add     dword [ATADST], 512
+        add     dword [ATALBA], 1
+        sub     ebp, 512
+        dec     dword [ATABAT]
+        jnz     .read_sector
         jmp     .sector
 .out:
         ret

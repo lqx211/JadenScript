@@ -309,13 +309,19 @@ FEATURES: frozenset[str] = frozenset(
         # compile to blocks scratch.mit.edu can run: no TurboWarp-only loop
         # blocks, and the extensions a project cannot ship are reported
         "vanillaScratch",
-        # The old spelling: still accepted, reported as obsolete.
+        # Rename every object and stop there: variables, lists, custom block
+        # labels, broadcast names and sprites become `v0`/`p0`/`c0`/`s0`, and
+        # nothing else about the project changes -- the same blocks, the same
+        # literals in the same slots, the same control flow. It is the rename
+        # half of `doObfuscation` without the decoys, the string pools, the
+        # integer constants or the state machines.
         "hideObjectNames",
     }
 )
 
-#: Obsolete feature spellings, mapped to the name that replaced them.
-FEATURE_RENAMES: dict[str, str] = {"hideObjectNames": "doObfuscation"}
+#: Obsolete feature spellings, mapped to the name that replaced them. Nothing
+#: here today: the parser reports ``I0002`` for any entry it finds.
+FEATURE_RENAMES: dict[str, str] = {}
 
 # Assignment forms, used by the parser and the highlighter alike.
 ASSIGN_OPS: frozenset[str] = frozenset({"=", "+=", "-=", "*=", "/=", "%="})

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import wave
 import struct
 import sys
 import tempfile
@@ -17,7 +18,7 @@ from contextlib import redirect_stdout
 from array import array
 from pathlib import Path
 
-from tools.sf2_bank import Sf2, bake, family_of, is_sustaining, main
+from tools.sf2_bank import Sf2, bake, bank_page, family_of, is_sustaining, kit_program, main, thin_table
 
 RATE = 22050
 
@@ -123,6 +124,12 @@ class FontBuilder:
             data.byteswap()
         body = _list("sdta", _chunk("smpl", data.tobytes())) + _list("pdta", pdta)
         return b"RIFF" + struct.pack("<I", len(body) + 4) + b"sfbk" + body
+
+
+def _write(directory: str, data: bytes, name: str) -> Path:
+    path = Path(directory) / name
+    path.write_bytes(data)
+    return path
 
 
 def one_preset_font() -> bytes:
@@ -241,6 +248,105 @@ class Sf2BankTests(unittest.TestCase):
         self.assertEqual(drums[38][0], 2)
         self.assertEqual(drums[38][2], 0)
 
+    def test_programs_keeps_only_the_instruments_an_edition_asked_for(self):
+        """A 489 MB font cannot be carried whole, so `--programs` is the choice.
+
+        `--programs` is the melodic list; the drum kit is chosen by `--kits`,
+        because the same program number means a different thing in bank 128 --
+        a list carrying the melodic 24, 25, 32 and 40 would otherwise bake four
+        kits nobody asked for, and a kit is sixty samples.
+        """
+        saved = Path(self.tmp.name) / "all.sf2"
+        saved.write_bytes(one_preset_font())
+        picked = Path(self.tmp.name) / "picked"
+        with redirect_stdout(io.StringIO()):
+            main(["build", str(saved), "-o", str(picked), "--programs", "0"])
+        report = json.loads((picked / "bank.json").read_text(encoding="utf-8"))
+        self.assertEqual([(p["bank"], p["program"]) for p in report["presets"]],
+                         [(0, 0), (128, 0)])
+
+        one = Path(self.tmp.name) / "one"
+        with redirect_stdout(io.StringIO()):
+            main(["build", str(saved), "-o", str(one), "--programs", "40"])
+        report = json.loads((one / "bank.json").read_text(encoding="utf-8"))
+        # The standard kit comes along: a General MIDI file's channel 10 is
+        # bank 128 program 0 whatever the melodic list says.
+        self.assertEqual([(p["bank"], p["program"]) for p in report["presets"]],
+                         [(0, 40), (128, 0)])
+
+        no_kits = Path(self.tmp.name) / "nokits"
+        with redirect_stdout(io.StringIO()):
+            main(["build", str(saved), "-o", str(no_kits), "--programs", "40",
+                  "--kits", ""])
+        report = json.loads((no_kits / "bank.json").read_text(encoding="utf-8"))
+        self.assertEqual([(p["bank"], p["program"]) for p in report["presets"]], [(0, 40)])
+
+    def test_keys_keeps_a_few_samples_per_instrument_and_stretches_between(self):
+        """A font that records one sample per key cannot be carried whole.
+
+        `--keys` takes every n-th sample and plays the notes between from the
+        nearest one, corrected by the distance -- what a sampler does with one
+        sample across four keys. The correction is what makes it right: the slot
+        is the kept sample, the semitones are `note - its root`.
+        """
+        font = FontBuilder()
+        samples = []
+        for i, root in enumerate((60, 64, 68, 72)):
+            sample = font.add_sample(f"S{i}", 400, root, (100, 300))
+            samples.append(sample)
+        zones = [[(43, root | (root << 8)), (54, 1), (53, samples[i])]
+                 for i, root in enumerate((60, 64, 68, 72))]
+        font.add_instrument("Four", zones)
+        font.add_preset("Four", 0, 0, 0)
+        sf2 = Sf2(_write(self.tmp.name, font.to_bytes(), "four.sf2"))
+        table = sf2.lut(sf2.presets[0], 100)
+        self.assertEqual({sample for sample, _, _, _ in table if sample >= 0}, set(samples))
+
+        thinned = thin_table(table, 2)
+        kept = {sample for sample, _, _, _ in thinned if sample >= 0}
+        self.assertEqual(len(kept), 2, thinned)
+        self.assertEqual(kept, {samples[0], samples[3]}, "the ends are kept")
+        for note, (sample, semis, _loop, _att) in enumerate(thinned):
+            if sample < 0:
+                continue
+            root = 60 if sample == samples[0] else 72
+            self.assertAlmostEqual(note - semis, root, places=3,
+                                   msg=f"note {note} on sample {sample}")
+
+    def test_a_zone_level_is_ignored_unless_asked_for(self):
+        """The fonts here are level-matched sample by sample, so their zone
+        attenuation is not a mix -- `MS_Basic`'s piano says -14 dB and its fast
+        strings -42 dB. The bake uses the samples as recorded and `--attenuation`
+        is the opt-in for a font that really means it."""
+        font = FontBuilder()
+        plain = font.add_sample("PLAIN", 400, 60, (100, 300), value=8000)
+        quiet = font.add_sample("QUIET", 400, 60, (100, 300), value=8000)
+        font.add_instrument("Plain", [[(43, 0 | (127 << 8)), (54, 1), (53, plain)]])
+        font.add_instrument("Quiet", [[(43, 0 | (127 << 8)), (54, 1), (53, quiet), (48, 60)]])
+        font.add_preset("Loud", 0, 0, 0)
+        font.add_preset("Soft", 0, 1, 1)
+        saved = Path(self.tmp.name) / "levels.sf2"
+        saved.write_bytes(font.to_bytes())
+
+        def peak_of(directory: Path, program: int) -> int:
+            report = json.loads((directory / "bank.json").read_text(encoding="utf-8"))
+            preset = next(p for p in report["presets"] if p["program"] == program)
+            slot = preset["notes"][60][0]
+            path = directory / "sounds" / preset["sprite"] / f"s{slot}.wav"
+            with wave.open(str(path)) as handle:
+                pcm = array("h", handle.readframes(handle.getnframes()))
+            return max(abs(v) for v in pcm)
+
+        as_recorded = Path(self.tmp.name) / "recorded"
+        with redirect_stdout(io.StringIO()):
+            main(["build", str(saved), "-o", str(as_recorded)])
+        self.assertEqual(peak_of(as_recorded, 0), peak_of(as_recorded, 1))
+
+        honoured = Path(self.tmp.name) / "honoured"
+        with redirect_stdout(io.StringIO()):
+            main(["build", str(saved), "-o", str(honoured), "--attenuation"])
+        self.assertAlmostEqual(peak_of(honoured, 1) / peak_of(honoured, 0), 0.5, places=2)
+
     def test_bake_repeats_the_loop_to_the_target_length(self):
         sample = self.sf2.samples[0]
         pcm, extended = bake(self.sf2, sample, 1, 0.5)
@@ -290,7 +396,9 @@ class Sf2BankTests(unittest.TestCase):
                                0.5, delta=0.05)
 
     def test_families(self):
-        self.assertEqual(family_of(self.sf2.presets[0]), "gm.a")
+        # Program 0 is its own family: a real piano is a sample per key, so it
+        # cannot share a sprite with the chromatic percussion (see FAMILIES).
+        self.assertEqual(family_of(self.sf2.presets[0]), "gm.p")
         self.assertEqual(family_of(self.sf2.presets[1]), "gm.c")
         self.assertEqual(family_of(self.sf2.presets[2]), "gm.h")
         self.assertTrue(is_sustaining(self.sf2.presets[1]))
@@ -303,7 +411,7 @@ class Sf2BankTests(unittest.TestCase):
         self.assertEqual(code, 0)
         report = json.loads((out / "bank.json").read_text(encoding="utf-8"))
         self.assertEqual(len(report["presets"]), 3)
-        self.assertEqual(set(report["sprites"]), {"synth.gm.a", "synth.gm.c", "synth.gm.h"})
+        self.assertEqual(set(report["sprites"]), {"synth.gm.p", "synth.gm.c", "synth.gm.h"})
         self.assertTrue((out / "synth.gm.jsw").exists())
         for sprite, info in report["sprites"].items():
             self.assertLessEqual(info["count"], 100)
@@ -318,6 +426,93 @@ class Sf2BankTests(unittest.TestCase):
         kick = next(s for s in report["sprites"][drums["sprite"]]["sounds"])
         self.assertEqual(kick["frames"], 120)
 
+    def test_a_midi_bank_number_is_not_a_sound_font_bank_number(self):
+        """MIDI bank 1 is a variation; sound font bank 128 is the drums.
+
+        They collide: 1 * 128 is 128, so a file that asks for MIDI bank 1 in a
+        font that has drums would otherwise play a drum kit on a melodic
+        channel. XG spells the kits 126 and 127 rather than GM2's 120, so
+        everything from 120 up is percussion.
+        """
+        banks = [0, 128]
+        self.assertEqual(bank_page(banks, 1, 0), 0, "MIDI bank 1 is not the drum bank")
+        self.assertEqual(bank_page(banks, 0, 0), 0)
+        self.assertEqual(bank_page(banks, 120, 3), 128)
+        self.assertEqual(bank_page(banks, 127, 0), 128, "XG names the drum kits 127")
+        self.assertEqual(bank_page(banks, 126, 0), 128)
+        self.assertEqual(bank_page([0], 120, 0), 0, "a font with no drums has to answer something")
+
+    def test_gm2_kit_numbers_find_their_program(self):
+        """GM2 numbers its kits 0, 1, 3, 8; the font keeps them 8 or 16 apart.
+
+        Handing the kit number straight to the bank is what played the standard
+        drums for a file that asked for the electronic kit, and kit 4 or 8 are
+        not even a multiple of 8 -- they are 25 and 56 in a GM font.
+        """
+        programs = {0, 8, 16, 24, 25, 32, 40, 48, 56}
+        self.assertEqual(kit_program(programs, 0), 0)
+        self.assertEqual(kit_program(programs, 1), 8)
+        self.assertEqual(kit_program(programs, 3), 24)
+        self.assertEqual(kit_program(programs, 4), 25)
+        self.assertEqual(kit_program(programs, 8), 56)
+        self.assertEqual(kit_program(programs, 24), 24, "a file that sends the program itself")
+        self.assertEqual(kit_program({0, 8}, 3), 8, "the nearest kit a thin bank carries")
+
+    def test_the_runtime_map_names_every_bank_and_its_kit_table(self):
+        """A loader finds a bank by its (CC0, CC32) pair and a kit by its number."""
+        out = Path(self.tmp.name) / "bank"
+        with redirect_stdout(io.StringIO()):
+            main(["build", str(self.path), "-o", str(out), "--sustain", "0.2", "--decay", "0.1"])
+
+        def read(name):
+            return json.loads((out / name).read_text(encoding="utf-8"))
+
+        # Melodic first, the drum bank last, and the drum bank answers to GM2's
+        # 120 rather than to the `1` its bank number would split into.
+        self.assertEqual(read("Bank.pageMsb.jsa"), [0, 120])
+        self.assertEqual(read("Bank.pageLsb.jsa"), [0, 0])
+        kits = read("Bank.kitMap.jsa")
+        self.assertEqual(len(kits), 2 * 128)
+        self.assertEqual(kits[128], 0)
+        self.assertEqual(kits[128 + 3], 0, "this fixture has one kit; every kit lands on it")
+        self.assertEqual(kits[3], 3, "the melodic page has no kits: a number is a program")
+        self.assertIn("public Song.bankBanks = 2;", (out / "map.jsw").read_text(encoding="utf-8"))
+
+    def test_the_drum_kits_can_come_from_another_font(self):
+        """`--drums-from`: the kits are read from that font, the rest from this one.
+
+        A kit whose samples are a performance sliced one key at a time cannot be
+        checked -- nothing in the zone table says which drum a slice is -- so the
+        drum bank has to be able to come from a font whose samples are *named*.
+        """
+        melodic = FontBuilder()
+        piano = melodic.add_sample("PIANO", 400, 60, (100, 300))
+        tonal = melodic.add_instrument("Tonal", [[(43, 0 | (127 << 8)), (54, 1), (53, piano)]])
+        melodic.add_preset("Main Piano", 0, 0, tonal)
+
+        drums = FontBuilder()
+        kick = drums.add_sample("NAMED KICK", 200, 36, (10, 100), value=3000)
+        kit = drums.add_instrument("Named Kit", [[(43, 0 | (127 << 8)), (54, 0), (53, kick)]])
+        drums.add_preset("Drum Font Kit", 128, 0, kit)
+
+        main_path = _write(self.tmp.name, melodic.to_bytes(), "main.sf2")
+        drum_path = _write(self.tmp.name, drums.to_bytes(), "drums.sf2")
+        out = Path(self.tmp.name) / "mixed"
+        with redirect_stdout(io.StringIO()):
+            code = main(["build", str(main_path), "-o", str(out), "--sustain", "0.2",
+                         "--decay", "0.1", "--drums-from", str(drum_path)])
+        self.assertEqual(code, 0)
+        report = json.loads((out / "bank.json").read_text(encoding="utf-8"))
+        names = {preset["name"] for preset in report["presets"]}
+        self.assertIn("Main Piano", names)
+        self.assertIn("Drum Font Kit", names, "the kit did not come from the drum font")
+        self.assertNotIn("Standard", names)
+        kit_preset = next(p for p in report["presets"] if p["bank"] == 128)
+        slot = kit_preset["notes"][36][0]
+        source = next(s["source"] for s in report["sprites"][kit_preset["sprite"]]["sounds"]
+                      if s["name"] == f"s{slot}")
+        self.assertEqual(source, "NAMED KICK")
+
     def test_generated_source_compiles(self):
         out = Path(self.tmp.name) / "bank"
         with redirect_stdout(io.StringIO()):
@@ -326,17 +521,59 @@ class Sf2BankTests(unittest.TestCase):
 
         _, project = compile_source((out / "synth.gm.jsw").read_text(encoding="utf-8"))
         sprites = {t.name for t in project.targets}
-        self.assertIn("synth.gm.a", sprites)
-        self.assertIn("synth.gm.h", sprites)
+        self.assertIn("synth.gm.p", sprites, "the piano's own sprite")
+        self.assertIn("synth.gm.h", sprites, "the drum kits' sprite")
+
+
+class OneShotTests(unittest.TestCase):
+    """A percussion sample is cut to one hit.
+
+    LX5's kits are slices of a kit *loop*: the sample behind a key holds its
+    drum, goes silent, and plays the next hit 1.3 s later. Played for one hit
+    that is heard as a second, wrong drum -- the bug this cut exists for.
+    """
+
+    RATE = 48000
+
+    def two_hits(self) -> array:
+        pcm = array("h", [0] * int(self.RATE * 1.6))
+        for i in range(int(self.RATE * 0.05)):
+            pcm[i] = 20000 if i % 2 else -20000
+        for i in range(int(self.RATE * 0.05), int(self.RATE * 0.3)):
+            pcm[i] = int(20000 * (1 - (i - self.RATE * 0.05) / (self.RATE * 0.25)))
+        for i in range(int(self.RATE * 1.25), int(self.RATE * 1.30)):
+            pcm[i] = 18000 if i % 2 else -18000
+        return pcm
+
+    def test_a_second_hit_is_cut_off(self):
+        from tools.sf2_bank import one_shot
+
+        out = one_shot(self.two_hits(), self.RATE)
+        self.assertLess(len(out), int(self.RATE * 0.4),
+                        f"the hit ends at 0.3 s, got {len(out) / self.RATE:.2f} s")
+        self.assertGreater(len(out), int(self.RATE * 0.25), "the hit itself has to survive")
+
+    def test_a_sample_that_never_goes_quiet_is_left_alone(self):
+        from tools.sf2_bank import one_shot
+
+        steady = array("h", [int(1500 * ((i % 40) - 20)) for i in range(int(self.RATE * 1.0))])
+        steady[0] = 20000
+        self.assertEqual(len(one_shot(steady, self.RATE)), len(steady),
+                         "a tone with no gap is one sound, not two")
+
+    def test_a_crash_that_decays_to_the_end_is_left_alone(self):
+        from tools.sf2_bank import one_shot
+
+        crash = array("h", [int(9000 * (1 - i / (self.RATE * 2))) * (1 if i % 2 else -1)
+                            for i in range(int(self.RATE * 2))])
+        self.assertEqual(len(one_shot(crash, self.RATE)), len(crash))
 
 
 def pcm_of(sf2: Sf2, sample) -> array:
-    body, size = sf2._sub["smpl"]
-    data = array("h")
-    data.frombytes(sf2.buf[body : body + size][sample.start * 2 : sample.end * 2])
-    if sys.byteorder == "big":
-        data.byteswap()
-    return data
+    """The reader's own, which seeks: the font is never held whole."""
+    from tools.sf2_bank import pcm_of as reader_pcm
+
+    return reader_pcm(sf2, sample)
 
 
 if __name__ == "__main__":

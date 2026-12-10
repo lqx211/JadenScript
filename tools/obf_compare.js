@@ -160,6 +160,12 @@ const PEN = {
 
 //: Lists whose order is not part of the contract: the pooled strings are
 //: deliberately shuffled, so only their contents can be compared.
+//
+// `--by-name` keys the state by variable *name* instead of by id. The
+// obfuscator keeps ids and renames labels, so ids are the right key there; the
+// minifier is the other way round (ids are shortened, names are untouched), so
+// comparing two builds of one project that were minified needs names.
+const BY_NAME = process.argv.includes("--by-name");
 function snapshot (vm) {
     const originals = vm.runtime.targets.filter((target) => target.isOriginal);
     return originals.map((target) => {
@@ -168,7 +174,8 @@ function snapshot (vm) {
             // A broadcast message is stored as a Stage variable whose *value*
             // is its name, and those names are renamed on purpose.
             if (variable.type === "broadcast_msg") continue;
-            state[id] = Array.isArray(variable.value)
+            const key = BY_NAME ? `${target.getName()}:${variable.name}` : id;
+            state[key] = Array.isArray(variable.value)
                 ? { list: variable.value.map(String) }
                 : { value: String(variable.value) };
         }

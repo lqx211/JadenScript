@@ -251,8 +251,9 @@ MESSAGES: tuple[Message, ...] = (
             "lost; a file-scope list of the same size moves to a ``.jsa`` side "
             "file instead."),
     Message("I0002", "info", "obsolete feature name",
-            "``hideObjectNames`` became ``doObfuscation``; it now hides custom "
-            "block labels and broadcast names too."),
+            "The switch still works, under the name the parser reports: the "
+            "rename table in ``jswc/keywords.py`` says which one replaced it. "
+            "Nothing is in that table today."),
     Message("I0001", "info", "renamed identifier",
             "Scratch names hold no spaces or punctuation and stop at 20 characters; "
             "the renamed spelling is what the project uses."),
@@ -452,6 +453,13 @@ MESSAGES: tuple[Message, ...] = (
             "zipped from outside gives ``folder/project.json`` and a renamed "
             "archive may not be a zip at all. The message names the first entry "
             "that was found instead."),
+
+    Message("E0091", "error", "Pen+ needs a TurboWarp build",
+            "``PenPlus.*`` is the Pen+ extension, which draws through WebGL on "
+            "the pen layer. Scratch cannot load a custom extension, so a "
+            "``--target scratch`` build would contain 86 blocks that never "
+            "resolve; build for TurboWarp, or keep the pentriangles in a "
+            "separate sprite behind ``#if TW``."),
 
     Message("E0090", "error", "a custom reporter needs TurboWarp",
             "Scratch's custom blocks are commands: a definition has no value to "

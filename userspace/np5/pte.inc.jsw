@@ -1,0 +1,815 @@
+// A pen text engine: a glyph is the horizontal runs of its bitmap, a string is
+// the sum of the face's own advances -- which is the whole reason to have a real
+// face instead of the console's 8 x 15 cells. "Settings" is 42 px of Roboto 11
+// where a cell grid would spend 64, and a proportional face is what makes a
+// dense settings page read as a page instead of as a spreadsheet of capitals.
+//
+// The face is baked by `tools/font_bake.py` into `assets/lists/Pte.*.jsa`; the
+// numbers here are the face at one size, drawn through
+// `Pen.setPenSize(scale)`, so a heading is the same glyphs at 1.5 and a hint is
+// the same glyphs at 0.85. It is Apache-2.0 (Roboto) and the licence travels with
+// it in `tools/fonts/` -- a baked table *is* the font, so a face that may not be
+// redistributed must not be baked.
+//
+// Case is the one thing a Scratch list cannot answer on its own: `item # of`
+// compares without case (`Cast.compare` lower-cases both sides), so a search for
+// "a" finds "A" and every lowercase glyph would come out as its capital. The
+// baked table is ASCII-ordered, though -- "A".."Z" are cells 34..59 and a
+// letter's lowercase glyph is exactly 32 cells further on -- so the glyph is
+// chosen by rule instead, the console's own (see `text` in piano.jsw): a letter
+// is lowercase unless it begins a word, and "^" before a word keeps it in
+// capitals (^FOV, ^HUD, ^MIDI). It is a zero-width marker, not a glyph.
+//
+// This is a body include: `piano.jsw` says `include "pte.inc.jsw"` inside its own
+// braces, so the tables and the cursor below land on the sprite that owns the
+// pen layer.
+
+include "pte.tables.jsw";
+include "cjk.tables.jsw";
+
+// The Chinese face's own three numbers, in stage pixels.
+//
+// `Cjk.em` is what one em of Chinese measures when the caller asks for an em of
+// Latin: 13 to `Pte.em`'s 11, a fifth larger, because a Han character is ink from
+// the top of its box to its baseline where a Latin capital is ink from an
+// ascender to a baseline -- at the same em a Chinese line reads as a footnote to
+// the English beside it.
+//
+// `Cjk.min` is the floor. A page's hint is drawn at 0.7 ems -- seven pixels --
+// and seven pixels of Chinese is a smudge: the strokes are one pixel each and
+// there are fifteen of them, so below about twelve the character is a mark that
+// stands for a word rather than a word. Everything a small call site asks for
+// below this is drawn at this, and the layout gives it the room (`pteWidth` is
+// the same em, so a chip grows with its label).
+//
+// `Cjk.pen` is the stroke width, in baked pixels of the glyph's own grid. One
+// pixel is what the bitmap is; a little over closes the half-pixel gap between
+// two rows that must touch, and much over turns 言's five horizontals into one
+// bar.
+public Cjk.em = 13;
+public Cjk.min = 12;
+public Cjk.pen = 1.15;
+public Pte.w = 0;                  // width of the last string, in screen pixels
+public Pte.text = "";              // `pageCut`'s result
+public Pte.ink = "#c8d2dc";        // the colour it was drawn in
+
+private _ptX;                      // where the next glyph starts
+private _ptY;                      // the baseline
+private _ptSc;                     // pixels per font pixel
+private _ptHalf;                   // half a font pixel, so a run butts its neighbour
+private _ptG;                      // the glyph's 1-based cell
+private _ptA;                      // its first run
+private _ptB;                      // ... and the one after its last
+private _ptI;                      // the character being drawn
+private _ptN;                      // characters in the string
+private _ptCh;
+private _ptW;                      // width of this glyph
+private _ptUp;                     // 1 when the next letter begins a word
+private _ptCaps;                   // 1 while a "^" word is being drawn
+private _ptLow;                    // 1 while the next letter is forced lowercase
+private _ptWord;                   // 1 while each word starts with a capital
+private _ptC;                      // the Chinese face's cell for this character
+private _ptLo;                     // a binary search's ends
+private _ptHi;
+private _ptMid;
+private _ptS;                      // a packed glyph
+private _ptS2;                     // ... and a cell's character
+private _ptN;                      // a packed digit as a number
+private _ptR0;                     // where a glyph's runs begin
+private _ptScC;                    // the Chinese face's scale
+private _ptEm;                     // one Chinese em, in stage pixels
+private _ptFacePx;                 // ... and the bake size the cell came from
+private _ptYface;                  // the ascent of the face this cell is in
+private _ptHalfC;                  // ... and half of it
+private _ptYC;                     // the top of its ascent box
+private _ptXC;                     // ... and its left edge, on a whole pixel
+private _ptYbase;                  // the baseline the string is drawn on
+private _ptPen;                    // the pen width the Chinese face wants
+private _ptDraw;                   // 1 to draw, 0 to measure only
+private _tr;                       // `tr`'s result: the interface's language
+
+// The interface, in the language the reader chose: the English string and its
+// Chinese, side by side at the call site. A table of pairs would be one more
+// thing to keep in step with the code that draws; these two strings sit where a
+// translator looks, and the branch is what `homeItemName` already did by hand.
+// `Set.lang` is 0 for English and 1 for 中文 -- it is saved with the rest of the
+// player's settings, so the choice survives a reload.
+private void tr(en, zh) { // warp
+    _tr = en;
+    if (Set.lang == 1) {
+        _tr = zh;
+    }
+}
+
+// Stage pixels per baked pixel for a face baked at `px`, plus the size the pen
+// wants for it. `_ptEm` is the em in stage pixels, so this is what makes two
+// faces of different bake sizes draw at the same size.
+private void pteFaceScale(px) { // warp
+    _ptFacePx = px;
+    if (_ptFacePx < 1) {
+        _ptFacePx = 1;
+    }
+    _ptScC = _ptEm / _ptFacePx;
+    // The floor is a *legible* em, not a whole baked pixel: twelve pixels of a
+    // sixteen-pixel face is a character twice the height of the Latin capitals
+    // beside it, which reads as a banner rather than as a word. The floor is what
+    // keeps a small call site from turning Chinese into a grey smudge -- below
+    // about twelve stage pixels a Han character is a mark, not a character.
+    if (_ptScC * _ptFacePx < Cjk.min) {
+        _ptScC = Cjk.min / _ptFacePx;
+    }
+    // A bitmap grown by a fraction grows *unevenly*: 1.46 pixels a row is a
+    // row, a row and a half, a row. Grown by half a pixel a row the pattern at
+    // least repeats. Shrunk, no snapping: 0.7 pixels a row merging into one is a
+    // correct downsample and any other number is a different size.
+    if (_ptScC > 1) {
+        _ptScC = Operators.round(_ptScC * 2) / 2;
+    }
+    _ptHalfC = _ptScC / 2;
+}
+
+// A string's width at `scale`, in screen pixels.
+private void pteWidth(s, scale) { // warp
+    pteRun(s, 0, 0, Pte.ink, scale, 0);
+}
+
+// A string with its left edge at `x` and its baseline at `y`.
+private void pteAt(s, x, y, ink, scale) { // warp
+    pteRun(s, x, y, ink, scale, 1);
+}
+
+// One character with an em of `em` *stage* pixels.
+//
+// `pteAt`'s scale is baked pixels per stage pixel, a number that only means
+// something to this file -- 88 for a whole page face, 0.125 for a footnote. The
+// cell terminal's grid is in stage pixels (two cells of it are one Han
+// character), so it asks in ems and this converts.
+private void pteEm(s, x, y, ink, em) { // warp
+    pteRun(s, x, y, ink, em * Pte.pz / Cjk.em, 1);
+}
+
+// ... and its right edge at `x`.
+private void pteRight(s, x, y, ink, scale) { // warp
+    Pte.ink = ink;
+    pteWidth(s, scale);
+    pteRun(s, x - Pte.w, y, ink, scale, 1);
+}
+
+// ... centred on `x`.
+private void pteCenter(s, x, y, ink, scale) { // warp
+    pteWidth(s, scale);
+    pteRun(s, x - Pte.w / 2, y, ink, scale, 1);
+}
+
+// The one loop every entry point goes through: walk the string, place each
+// glyph, and hand back the pen position it ended at.
+private void pteRun(s, x, y, ink, scale, draw) { // warp
+    Pte.ink = ink;
+    _ptX = x;
+    // `y` is the baseline a caller thinks in: the runs are measured down from
+    // the top of the face's box, so the first row of ink is `ascent` below it.
+    _ptY = y + Pte.ascent * scale;
+    _ptSc = scale;
+    _ptHalf = scale / 2;
+    // One em of Chinese, in *stage* pixels, for this call site: a Chinese em is
+    // `Cjk.em` where a Latin em is `Pte.em`, and that is the one place the two
+    // faces are allowed to differ. Every face is then a number of baked pixels
+    // per em (`pteFaceScale`), so the same em draws the same size whether it
+    // comes out of the 16-pixel fallback or the 40-pixel interface face.
+    _ptEm = scale / Pte.pz * Cjk.em;
+    if (Pte.pz <= 0) {
+        _ptEm = scale;
+    }
+    pteFaceScale(Cjk.px);
+    _ptHalfC = _ptScC / 2;
+    _ptYbase = y;
+    _ptDraw = draw;
+    _ptUp = 1;
+    _ptCaps = 0;
+    _ptLow = 0;
+    _ptWord = 0;
+    if (draw == 1) {
+        penInk(ink);
+        Pen.setPenSize(scale);
+    }
+    _ptN = Operators.length(s);
+    _ptI = 0;
+    repeat (_ptN) {
+        _ptI += 1;
+        _ptCh = Operators.letterOf(_ptI, s);
+        pteGlyph();
+        _ptX += _ptW;
+    }
+    Pte.w = _ptX - x;
+}
+
+// One glyph: its cell, its runs, and the advance that places the next one.
+private void pteGlyph() { // warp
+    _ptW = 0;
+    if (_ptCh == "^") {
+        // A case marker, not a glyph: zero width, and the word it introduces
+        // keeps its capitals.
+        _ptCaps = 1;
+    } elif (_ptCh == "#") {
+        // Word-initial capitals from here on: the mode the song titles and the
+        // lyrics are drawn in. They are *data* -- a file's own name -- and no
+        // marker can be put inside them, because the player never sees the
+        // letters it is given. So the rule that a word starts with a capital,
+        // which the strings no longer use, is switched back on for them.
+        _ptWord = 1;
+    } elif (_ptCh == "|") {
+        // One capital letter, and only that one. `^` is a *word* in capitals
+        // (^MIDI, ^FPS); a proper noun in the middle of a sentence needs a
+        // marker for a single letter, or "Note Player" is "Note player" --
+        // which is what the sentence rule below does to it.
+        _ptUp = 1;
+    } elif (_ptCh == "~") {
+        // The other half of the rule, and the only way to write it: Scratch's
+        // `=` is case-blind, so a string cannot say "this letter is a small k"
+        // -- the engine can only be told. `~` marks the next letter as
+        // lowercase, which is what "@lqx211" and "kB" need: without it every
+        // letter after an "@" is a capital, because punctuation ends a word.
+        _ptLow = 1;
+    } else {
+        _ptG = Pte.chars.indexOf(_ptCh);
+        if (_ptG > 0) {
+            if (_ptG >= 34 && _ptG <= 59) {
+                // A letter: cell 34 is "A", so any lowercase letter lands on its
+                // capital here and the glyph it wants is the cell 32 further on.
+                if (_ptLow == 1 || (_ptUp == 0 && _ptCaps == 0)) {
+                    _ptG += 32;
+                }
+                _ptUp = 0;
+                _ptLow = 0;
+            } else {
+                // The end of a sentence is the only thing that starts a new
+                // capital. Every other character -- a space above all -- leaves
+                // the flag where it is, which is what makes this *sentence*
+                // case rather than title case: "Daw mode needs a fast computer"
+                // is what the strings say, and a reader writes it that way.
+                //
+                // A full stop inside a name still counts ("V5.2 Beta 4"), which
+                // is the one place the two rules disagree and the sentence rule
+                // is the one that gets it right.
+                if (_ptWord == 1 || _ptCh == "." || _ptCh == "!" || _ptCh == "?") {
+                    _ptUp = 1;
+                }
+                _ptCaps = 0;
+                _ptLow = 0;
+            }
+            if (_ptDraw == 1) {
+                _ptA = Pte.start.get(_ptG);
+                _ptB = Pte.start.get(_ptG + 1);
+                while (_ptA < _ptB) {
+                    // A run is one row of the bitmap: from its first pixel to
+                    // its last, half a pixel short so two runs that touch do not
+                    // overlap into a blob.
+                    //
+                    // Every baked row is drawn, and they are closer together
+                    // than the pen is wide on purpose: the face is baked at
+                    // eight times the size it is drawn, so eight rows of the
+                    // same span land on one screen row, and eight strokes of an
+                    // eighth of a pixel are what one pixel of ink *is*. Drawing
+                    // one of them leaves a hairline with gaps in it -- measured
+                    // and looked at, not assumed -- so the repeats stay.
+                    Motion.setXY(_ptX + Pte.runs.get(_ptA) * _ptSc,
+                                 _ptY - Pte.runs.get(_ptA + 1) * _ptSc);
+                    Pen.penDown();
+                    Motion.setXY(_ptX + (Pte.runs.get(_ptA) + Pte.runs.get(_ptA + 2)) * _ptSc - _ptHalf,
+                                 _ptY - Pte.runs.get(_ptA + 1) * _ptSc);
+                    Pen.penUp();
+                    _ptA += 3;
+                }
+            }
+            _ptW = Pte.wid.get(_ptG) * _ptSc;
+        } else {
+            // Not in the Latin face. A Chinese title is the reason this branch
+            // exists at all: the second face is asked, and it answers for
+            // Chinese, kana and the CJK punctuation -- or the character is a
+            // space's worth of air, so a string with one odd mark in it still
+            // lines up.
+            pteCjk();
+            if (_ptC > 0) {
+                // Which of the two faces this cell came from decides the scale,
+                // the baseline and the pen -- and it is decided here, before the
+                // advance is asked for, so measuring a string and drawing it can
+                // never disagree about how wide a character is.
+                if (_ptC > Cjk.n) {
+                    pteFaceScale(Ui.px);
+                    _ptYface = Ui.ascent;
+                } else {
+                    pteFaceScale(Cjk.px);
+                    _ptYface = Cjk.ascent;
+                }
+                if (_ptDraw == 1) {
+                    pteCjkRuns();
+                }
+                // Every glyph in this face is one em wide, so the advance is
+                // the em: a per-cell width list was four thousand copies of the
+                // same number, twenty kilobytes of `project.json` for a constant
+                // -- and the release build is 2.5 kB over Scratch's limit.
+                _ptW = _ptFacePx * _ptScC;
+            } else {
+                // A character neither face has. Silence would read as a bug in
+                // the text; a hollow box is the oldest convention there is for
+                // "this glyph is not here", and it costs four strokes.
+                if (_ptDraw == 1) {
+                    penInk(Pte.ink);
+                    Pen.setPenSize(1 * Pte.k);
+                    _ptYC = _ptYbase + Cjk.ascent * _ptScC;
+                    Motion.setXY(_ptX + 2, _ptYC - 11);
+                    Pen.penDown();
+                    Motion.setXY(_ptX + 11, _ptYC - 11);
+                    Motion.setXY(_ptX + 11, _ptYC - 2);
+                    Motion.setXY(_ptX + 2, _ptYC - 2);
+                    Motion.setXY(_ptX + 2, _ptYC - 11);
+                    Pen.penUp();
+                    Pen.setPenSize(_ptSc);
+                }
+                _ptW = 10 * _ptScC;
+            }
+            _ptCaps = 0;
+            _ptLow = 0;
+        }
+    }
+}
+
+// The Chinese face's glyph for `_ptCh`, into `_ptC` (0 when it has none).
+//
+// A binary search, not `indexOf`: the table is four thousand entries, and a
+// linear scan of it for every Chinese character of every repaint is the whole
+// frame. `Cjk.chars` is baked in code-point order and Scratch's `<` compares
+// strings by code unit, so the search is the ordinary one.
+private void pteCjk() { // warp
+    // The interface's own characters are a *second* face of the same glyphs,
+    // baked four times as fine, and they are asked for first: the menus, the
+    // labels and the DAW are what a reader looks at, and they are the three
+    // hundred characters the interface is written in. A title -- which is data,
+    // and may be any of four thousand characters -- falls through to the
+    // 16-pixel face, which is small enough to fit in project.json.
+    pteFind(Cjk.chars, Cjk.n, 0);
+    if (_ptC == 0 && Ui.n > 0) {
+        pteFind(Ui.chars, Ui.n, Cjk.n);
+        // ... but only when this call site is big enough for that face's detail
+        // to survive. A bitmap baked at 40 pixels drawn at twelve has three rows
+        // of its own per screen pixel, and the *gaps* between strokes -- two
+        // pixels of a 40-pixel glyph -- are a fifth of a pixel: they vanish, and
+        // 音 becomes a stack of bars. Past about 3:1 the coarse face is the
+        // sharper of the two, which is the whole reason there are two: a menu
+        // item (an em of eighteen) gets the fine one, a strip's volume label
+        // (twelve) gets the coarse one.
+        if (_ptC > Cjk.n && Ui.px > _ptEm * 3) {
+            pteFind(Cjk.chars, Cjk.n, 0);
+        }
+    }
+}
+
+// A binary search of one face's characters, into `_ptC`, offset by `base` so the
+// two faces share one cell space: cells 1..`Cjk.n` are the fallback face and
+// `Cjk.n + 1 .. Cjk.n + Ui.n` are the interface one.
+private void pteFind(src, n, base) { // warp
+    _ptC = 0;
+    _ptLo = 1;
+    _ptHi = n;
+    while (_ptLo <= _ptHi) {
+        _ptMid = Operators.math("floor", (_ptLo + _ptHi) / 2);
+        _ptS2 = Operators.letterOf(_ptMid, src);
+        if (_ptS2 == _ptCh) {
+            _ptC = base + _ptMid;
+            _ptLo = n + 1;
+        } elif (_ptCh < _ptS2) {
+            _ptHi = _ptMid - 1;
+        } else {
+            _ptLo = _ptMid + 1;
+        }
+    }
+}
+
+// The glyph's runs, unpacked the first time it is drawn.
+//
+// A packed glyph is a string of hex digits, three per run -- the x, the y and
+// the length, each one digit at 12 px. Unpacking it here, once, keeps the
+// drawing loop the *same* loop the Latin face uses: by the time this returns,
+// `Cjk.run` holds ordinary triples and `Cjk.of` points at them. A title of
+// twenty characters decodes once and is then as cheap to draw as English.
+private void pteCjkRuns() { // warp
+    // Two lists indexed by cell, padded once: `replace item` on a list that is
+    // too short does nothing, and a decode that silently forgot where it put a
+    // glyph would draw it twice.
+    // One cell space for both faces: `Cjk.n` cells of fallback then `Ui.n` of
+    // interface, so a cell number says which list it came from and the decode
+    // below is one path.
+    if (Cjk.of.length() < Cjk.n + Ui.n) {
+        _ptLo = Cjk.of.length();
+        while (_ptLo < Cjk.n + Ui.n) {
+            Cjk.of.add(0);
+            Cjk.len.add(0);
+            _ptLo += 1;
+        }
+    }
+    if (Cjk.of.get(_ptC) < 1) {
+        _ptS = Cjk.runs.get(_ptC);
+        _ptBits = Cjk.bits;
+        if (_ptC > Cjk.n) {
+            _ptS = Ui.runs.get(_ptC - Cjk.n);
+            _ptBits = Ui.bits;
+        }
+        // Three items a run: the cell has to point at an *item*, not at a
+        // run count, or the second Chinese character of a string starts a
+        // third of the way into the first one's runs and comes out as bars.
+        Cjk.of.set(_ptC, Cjk.end * 3 + 1);
+        _ptHi = 1;
+        _ptLo = Operators.length(_ptS);
+        // Where this glyph's runs start. The count written below is the
+        // distance the run list moved, not a counter kept alongside it: the
+        // counter and the list disagreed, and a glyph whose count came out
+        // short drew a third of its strokes and nothing else.
+        _ptR0 = Cjk.end;
+        // Two forms, because a bitmap's runs are short: at sixteen pixels every
+        // field is under thirty-two, so a *pair* of runs is thirty bits and five
+        // six-bit symbols hold exactly that -- a fifth of the table back. A
+        // thirty-two-pixel face has runs that need the sixth bit and keeps the
+        // wide form, three symbols a run.
+        if (_ptBits == 4) {
+            while (_ptHi + 3 <= _ptLo) {
+                // Four symbols into one twenty-four-bit number, then into the
+                // two twelve-bit runs it was made of -- the form a fourteen-pixel
+                // face fits in, and a fifth smaller than the five-symbol one.
+                _ptV = 0;
+                _ptK1 = 0;
+                while (_ptK1 < 4) {
+                    pteB64(Operators.letterOf(_ptHi + _ptK1, _ptS));
+                    _ptV = _ptV * 64 + _ptN;
+                    _ptK1 += 1;
+                }
+                _ptHi += 4;
+                _ptA2 = Operators.math("floor", _ptV / 4096);
+                _ptB2 = _ptV - _ptA2 * 4096;
+                Cjk.run.add(Operators.math("floor", _ptA2 / 256));
+                Cjk.run.add(Operators.math("floor", _ptA2 / 16) % 16);
+                Cjk.run.add(_ptA2 % 16);
+                Cjk.run.add(Operators.math("floor", _ptB2 / 256));
+                Cjk.run.add(Operators.math("floor", _ptB2 / 16) % 16);
+                Cjk.run.add(_ptB2 % 16);
+                Cjk.end += 2;
+            }
+        } elif (_ptBits == 5) {
+            while (_ptHi + 4 <= _ptLo) {
+                // Five symbols into one thirty-bit number, then into the two
+                // fifteen-bit runs it was made of.
+                _ptV = 0;
+                _ptK1 = 0;
+                while (_ptK1 < 5) {
+                    pteB64(Operators.letterOf(_ptHi + _ptK1, _ptS));
+                    _ptV = _ptV * 64 + _ptN;
+                    _ptK1 += 1;
+                }
+                _ptHi += 5;
+                _ptA2 = Operators.math("floor", _ptV / 32768);
+                _ptB2 = _ptV - _ptA2 * 32768;
+                Cjk.run.add(Operators.math("floor", _ptA2 / 1024));
+                Cjk.run.add(Operators.math("floor", _ptA2 / 32) % 32);
+                Cjk.run.add(_ptA2 % 32);
+                Cjk.run.add(Operators.math("floor", _ptB2 / 1024));
+                Cjk.run.add(Operators.math("floor", _ptB2 / 32) % 32);
+                Cjk.run.add(_ptB2 % 32);
+                Cjk.end += 2;
+            }
+        }
+        while (_ptHi + 2 <= _ptLo) {
+            // The wide form, and the tail of an odd run count in the narrow one.
+            pteB64(Operators.letterOf(_ptHi, _ptS));
+            Cjk.run.add(_ptN);
+            pteB64(Operators.letterOf(_ptHi + 1, _ptS));
+            Cjk.run.add(_ptN);
+            pteB64(Operators.letterOf(_ptHi + 2, _ptS));
+            Cjk.run.add(_ptN);
+            Cjk.end += 1;
+            _ptHi += 3;
+        }
+        Cjk.len.set(_ptC, Cjk.end - _ptR0);
+    }
+    // The stroke has to be *this* face's pixel, not the Latin one's: the Latin
+    // face is baked eight times the size it is drawn, so its pen is a tenth of
+    // a pixel wide -- right for eight overlapping rows of a hairline glyph, and
+    // a comb of pale streaks for a Chinese one. One pixel of the baked grid, and
+    // never thinner than a screen pixel, or a 10-pixel character is all gaps.
+    // A pixel of the glyph's own grid, and not a hair less. Thinner was tried --
+    // two thirds of a row, to keep the strokes apart when a small stage is
+    // stretched to a big window -- and it is worse: a run one pixel long drawn
+    // with a pen thinner than a pixel is a *dot*, so every vertical stroke of a
+    // character came out as a dotted line. Rows that touch are what a bitmap is.
+    // A fifth of a pixel bold, because a Chinese glyph is one-pixel strokes: at
+    // exactly one pixel a diagonal is a dotted line and a horizontal that lands
+    // between two rows disappears. The pen's dot is round, so a little over
+    // costs nothing in strokes and is the difference between 载 and a comb.
+    // The pen scales with the face: the interface one is drawn at a third of a
+    // baked pixel per screen pixel at the design size, so its stroke is a third
+    // of a pixel wide and its rows overlap into a stroke instead of stacking
+    // into a staircase of blocks.
+    // The pen is the face's own row pitch times `Cjk.pen`, and it is *not*
+    // floored at a screen pixel: a face baked three times the size it is drawn
+    // wants a third of a pixel of pen, and that is how its rows overlap into a
+    // smooth stroke. Measured both ways at the same call site: 0.5 of a pixel
+    // reads as a character, a whole pixel as a row of bars (the rows are half a
+    // pixel apart, so a one-pixel pen paints both of them and fills the gaps).
+    _ptPen = _ptScC * Cjk.pen;
+    if (_ptPen < 0.18 * Pte.k) {
+        _ptPen = 0.18 * Pte.k;
+    }
+    penInk(Pte.ink);
+    Pen.setPenSize(_ptPen);
+    _ptA = Cjk.of.get(_ptC);
+    _ptB = _ptA + Cjk.len.get(_ptC) * 3;
+    // The face is drawn at its own size, so the character sits on the baseline
+    // through `Cjk.ascent` rather than the Latin face's.
+    //
+    // The corner is *whole* pixels, and that is not a detail: the pen draws a
+    // one-pixel stroke where it is told, and a glyph placed at 68.5 puts every
+    // horizontal at half a pixel -- which the rasteriser spreads over two rows at
+    // half the opacity, and a fifteen-run character reads as a pale comb. The
+    // advance still comes from the unrounded pen, so the line keeps its metrics.
+    _ptXC = Operators.round(_ptX);
+    _ptYC = Operators.round(_ptYbase + _ptYface * _ptScC);
+    while (_ptA < _ptB) {
+        Motion.setXY(_ptXC + Cjk.run.get(_ptA) * _ptScC,
+                     _ptYC - Cjk.run.get(_ptA + 1) * _ptScC);
+        Pen.penDown();
+        Motion.setXY(_ptXC + (Cjk.run.get(_ptA) + Cjk.run.get(_ptA + 2)) * _ptScC - _ptHalfC,
+                     _ptYC - Cjk.run.get(_ptA + 1) * _ptScC);
+        Pen.penUp();
+        _ptA += 3;
+    }
+    // Back to the Latin pen: the next character of the string may be a letter.
+    Pen.setPenSize(_ptSc);
+}
+
+// One digit of a packed run, as a number, into `_ptN`. The sixty-four symbols of
+// `Cjk.val`, in the order `indexOf` finds them: a list is searched case-blind,
+// so the alphabet is uppercase only and no two of its members differ by case
+// alone -- otherwise "A" and "a" would land on the same cell and a run would
+// decode to the wrong shape.
+private void pteB64(ch) { // warp
+    _ptN = Cjk.val.indexOf(ch) - 1;
+    if (_ptN < 0) {
+        _ptN = 0;
+    }
+    if (_ptN > 63) {
+        _ptN = 63;
+    }
+}
+
+// ---- the page's own coordinates --------------------------------------------
+//
+// A page is laid out the way a screen designer lays one out: in pixels from the
+// top-left corner of a 360-pixel-tall box, stretched to whatever stage the
+// player was handed. `Pte.k` is that stretch, and `Pte.wide` the box's width --
+// wider than it is tall on a wide stage, so the pane grows and the sidebar does
+// not. The same box is what the pointer is mapped back into, so a hit test and a
+// drawn row can never disagree about where row four is.
+
+// The transparency every page stroke is drawn at: 0 solid, 100 invisible. The
+// pen has an `alpha` of its own -- `set pen [transparency] to` -- but a colour
+// set from a hex string resets it, so it has to be re-applied after every colour
+// and that is what `penInk` below is for. Only the pages use it: the picture
+// behind them is never drawn at a partial alpha.
+public Pte.alpha = 0;
+
+public Pte.k = 1;                  // design pixels -> stage pixels
+public Pte.pz = 1;                 // stage pixels per baked pixel, at scale 1
+public Pte.wide = 480;             // the design box's width
+public Pte.right = 524;            // where the pane's content column ends
+public Pte.band = 16;              // a filled box is drawn in bands this tall
+private _ptT;                      // band top
+private _ptU;                      // band bottom
+private _pcN;                      // characters in a string being cut
+private _pcI;                      // the one being tried
+private _pcT;                      // the prefix that still fits
+
+private void pageLayout() { // warp
+    // One design pixel is one stage pixel, at every resolution: the page fills
+    // the stage by *having more room*, not by zooming. A 1366 x 768 stage shows
+    // the same eleven-pixel Roboto in the same thirty-pixel rows as a 480 x 360
+    // one -- with twenty-two rows of pane instead of eight, and a wider column.
+    // Scaling the page with the stage instead makes every row a banner.
+    Pte.k = 1;
+    Pte.wide = Screen.w;
+    Pte.right = Pte.wide - 16;
+    // The face is baked larger than the size it is *drawn* at, so that one baked
+    // pixel lands on about one screen pixel instead of two: the pen can only draw
+    // lines, so a glyph is rasterised before it is ever drawn, and a table baked
+    // at the drawn size is a table of two-pixel blocks the moment the stage is
+    // stretched. A caller's `scale` therefore means ems, not baked pixels.
+    // A table baked before the face had an em (`Pte.em`) is a table of design
+    // pixels already, so its scale is one to one. Dividing by a zero here would
+    // make every string invisible, which is a hard bug to read on a black page.
+    if (Pte.px > 0 && Pte.em > 0) {
+        Pte.pz = Pte.em / Pte.px;
+    } else {
+        Pte.pz = 1;
+    }
+    // The pane's viewport is what is left between the header and the footer, so
+    // it grows with the stage. These are the same numbers the drawing uses, and
+    // every path that needs them calls this first.
+    Set.vpTop = 78;
+    Set.vpBot = Screen.h - 38;
+}
+
+// The transparency the next page stroke is drawn at. A block rather than an
+// assignment at the call site because a class body is compiled in order, and the
+// paint loop that uses it comes *before* this file's declarations: an assignment
+// there would declare `Pte.alpha` first, with a value that is not the constant a
+// declaration has to carry.
+private void pageAlpha(a) {
+    Pte.alpha = a;
+}
+
+// Where a design pixel lands on the stage. `x` is from the left edge, `y` from
+// the top.
+private void pageSpot(x, y) { // warp
+    Motion.setXY(Pte.k * (x - Pte.wide / 2), Screen.h / 2 - Pte.k * y);
+}
+
+// A filled box. A pen is a round dot with no cap of its own, so a box is a stack
+// of strokes short of its edges by half a stroke -- that is what makes the ends
+// square, and a stroke that is exactly the box's height would leave two round
+// scallops in its corners instead. A box narrower than a band is filled the other
+// way round, one vertical stroke, because fourteen bands of a three-pixel
+// scrollbar are fourteen dots with gaps between them.
+private void pageFill(hex, x0, y0, x1, y1) { // warp
+    penInk(hex);
+    if (x1 - x0 >= Pte.band) {
+        _ptT = y0;
+        while (_ptT < y1) {
+            _ptU = _ptT + Pte.band;
+            if (_ptU > y1) {
+                _ptU = y1;
+            }
+            Pen.setPenSize((_ptU - _ptT) * Pte.k);
+            pageSpot(x0 + (_ptU - _ptT) / 2, (_ptT + _ptU) / 2);
+            Pen.penDown();
+            pageSpot(x1 - (_ptU - _ptT) / 2, (_ptT + _ptU) / 2);
+            Pen.penUp();
+            _ptT = _ptU;
+        }
+        // Each band's ends are round, so the box's sides would be a stack of
+        // half-circles: one stroke down each side fills the notches and rounds
+        // the corners, which is the shape a panel wants anyway.
+        Pen.setPenSize(Pte.band * Pte.k);
+        pageSpot(x0 + Pte.band / 2, y0 + Pte.band / 2);
+        Pen.penDown();
+        pageSpot(x0 + Pte.band / 2, y1 - Pte.band / 2);
+        Pen.penUp();
+        pageSpot(x1 - Pte.band / 2, y0 + Pte.band / 2);
+        Pen.penDown();
+        pageSpot(x1 - Pte.band / 2, y1 - Pte.band / 2);
+        Pen.penUp();
+    } else {
+        Pen.setPenSize((x1 - x0) * Pte.k);
+        pageSpot((x0 + x1) / 2, y0 + (x1 - x0) / 2);
+        Pen.penDown();
+        pageSpot((x0 + x1) / 2, y1 - (x1 - x0) / 2);
+        Pen.penUp();
+    }
+}
+
+// The paper behind the box, edge to edge: the page is a window on the stage, so
+// whatever is left over beside it is still paper and not last frame's picture.
+//
+// One stroke, not a stack of bands. `fillRows` steps 60 pixels with a 64-pixel
+// pen, so neighbouring bands overlap by four -- invisible at full opacity, and a
+// darker line every 60 pixels while the page is fading in, because the overlap
+// has twice the alpha of the rest. A single stroke of the pen's own 1200-pixel
+// maximum covers any stage up to 1200 high with no seam at all; past that the
+// bands are the only way, and no stage anyone runs this on is that tall.
+private void pageWash(hex) { // warp
+    if (Screen.h <= 1200) {
+        penInk(hex);
+        Pen.setPenSize(1200);
+        pageSpot(-Pte.band, Screen.h / 2);
+        Pen.penDown();
+        pageSpot(Pte.wide + Pte.band, Screen.h / 2);
+        Pen.penUp();
+    } else {
+        fillRows(hex, Screen.h / 2 + 24, Screen.h / -2 - 24);
+    }
+}
+
+// A rule: one stroke of `w` design pixels, which is what a hairline separator is.
+private void pageRule(hex, x0, y0, x1, y1, w) { // warp
+    penInk(hex);
+    Pen.setPenSize(w * Pte.k);
+    pageSpot(x0, y0);
+    Pen.penDown();
+    pageSpot(x1, y1);
+    Pen.penUp();
+}
+
+// Text in design pixels: `x` is the left edge or, for the right-aligned forms,
+// the edge the string ends at; `base` is the baseline. `scale` is in design
+// pixels per baked pixel, so 1.0 is the face as it was baked.
+private void pageText(s, x, base, ink, scale) { // warp
+    pteAt(s, Pte.k * (x - Pte.wide / 2), Screen.h / 2 - Pte.k * base, ink, scale * Pte.pz);
+}
+
+private void pageTextRight(s, x, base, ink, scale) { // warp
+    // Measured first, because the left edge a right-aligned string starts at is
+    // the edge it ends at minus its own width.
+    pteWidth(s, scale * Pte.pz);
+    pteAt(s, Pte.k * (x - Pte.wide / 2) - Pte.w, Screen.h / 2 - Pte.k * base,
+          ink, scale * Pte.pz);
+}
+
+private void pageTextCenter(s, x, base, ink, scale) { // warp
+    pteWidth(s, scale * Pte.pz);
+    pteAt(s, Pte.k * (x - Pte.wide / 2) - Pte.w / 2, Screen.h / 2 - Pte.k * base,
+          ink, scale * Pte.pz);
+}
+
+// A chevron, 8 x 5: two strokes meeting at a point. `dir` 1 opens downward and
+// -1 opens upward. The settings page's numbers are stepped by these; a "^" is a
+// character in a font, and a control wants a shape.
+private void pageChevron(x, cy, dir, ink) { // warp
+    penInk(ink);
+    Pen.setPenSize(1.4 * Pte.k);
+    pageSpot(x, cy - 2 * dir);
+    Pen.penDown();
+    pageSpot(x + 4, cy + 2 * dir);
+    pageSpot(x + 8, cy - 2 * dir);
+    Pen.penUp();
+}
+
+// A left arrow, 8 x 8: the way back, drawn rather than spelled with "<".
+private void pageArrowLeft(x, cy, ink) { // warp
+    penInk(ink);
+    Pen.setPenSize(1.4 * Pte.k);
+    pageSpot(x + 6, cy - 4);
+    Pen.penDown();
+    pageSpot(x + 2, cy);
+    pageSpot(x + 6, cy + 4);
+    Pen.penUp();
+}
+
+// A right arrow, 8 x 8: the menu's cursor. The face has no arrow glyphs -- the
+// user's own face bakes every one of them as the same empty box -- so an arrow
+// is drawn, never spelled.
+private void pageArrowRight(x, cy, ink) { // warp
+    penInk(ink);
+    Pen.setPenSize(1.4 * Pte.k);
+    pageSpot(x, cy - 4);
+    Pen.penDown();
+    pageSpot(x + 4, cy);
+    pageSpot(x, cy + 4);
+    Pen.penUp();
+}
+
+// A pencil, 10 x 8, in two strokes: a body and a tapered point. At this size --
+// ten pixels on a 480-wide stage -- anything finer than a bold slash and a nib
+// is a smudge: the first version had a ferrule and a tip line and read as "/".
+private void pagePencil(x, cy, ink) { // warp
+    penInk(ink);
+    Pen.setPenSize(3 * Pte.k);
+    pageSpot(x + 3, cy + 2.5);
+    Pen.penDown();
+    pageSpot(x + 8.5, cy - 3);
+    Pen.penUp();
+    Pen.setPenSize(1.6 * Pte.k);
+    pageSpot(x + 1, cy + 4.5);
+    Pen.penDown();
+    pageSpot(x + 3.4, cy + 2.2);
+    Pen.penUp();
+}
+
+// A string's width in design pixels, at `scale`.
+private void pageWidth(s, scale) { // warp
+    pteWidth(s, scale * Pte.pz);
+    Pte.w = Pte.w / Pte.k;
+}
+
+// `s` cut to fit `maxW` design pixels, into `Pte.text`: a title that runs off the
+// sidebar is a title whose last word says nothing, so it ends in an ellipsis
+// instead of being sliced by the pane beside it.
+private void pageCut(s, maxW, scale) { // warp
+    pageWidth(s, scale);
+    if (Pte.w <= maxW) {
+        Pte.text = s;
+    } else {
+        // One width pass per character is affordable for a title and no more:
+        // the string is short and this runs once per paint.
+        Pte.text = "";
+        _pcN = Operators.length(s);
+        _pcI = 0;
+        _pcT = "";
+        while (_pcI < _pcN) {
+            _pcI += 1;
+            _pcT = join(_pcT, Operators.letterOf(_pcI, s));
+            pageWidth(join(_pcT, "..."), scale);
+            if (Pte.w > maxW) {
+                _pcI = _pcN;
+            } else {
+                Pte.text = _pcT;
+            }
+        }
+        Pte.text = join(Pte.text, "...");
+    }
+}

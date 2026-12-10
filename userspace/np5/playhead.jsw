@@ -1,0 +1,74 @@
+// ---- the playhead -----------------------------------------------------------
+//
+// The arrangement repaints as a whole -- a pen layer has no partial erase, and a
+// pen is *one canvas for the whole stage*, so "erase all" from here would wipe
+// the arrangement with it -- which means one frame of the DAW is every stroke in
+// it: forty thousand on a wide stage, and that picture arrives a few dozen times
+// a second at best. A cursor drawn inside it therefore moves in those steps, and
+// a cursor that steps is the one thing a reader watching a song notices: the
+// notes are already smooth (they are the sound) and the line that is supposed to
+// be following them is not.
+//
+// So the line is a **costume**, not a pen stroke: a sprite the renderer moves
+// without anyone repainting anything. One `setXY` a frame, at whatever rate the
+// stage runs, while the arrangement behind it arrives as often as its own drawing
+// can afford. The picture is a two-pixel bar on a *square* canvas, because a
+// costume scales uniformly -- a bar drawn in a 2 x 270 picture would fatten as it
+// was stretched to a taller stage, and this one is two pixels at any size.
+//
+// The numbers are the arrangement's own: `Daw.side`, `Daw.laneR`, `Daw.bar`, and
+// the window of ticks the pane is showing. Nothing here recomputes a layout -- if
+// the two ever disagreed, the line would sit where the music is not.
+playhead: x=0, y=0, size=100, direction=90, show=0;
+class playhead {
+    import "assets/playhead.svg" as "Bar";
+
+    private _phX;
+    private _phY;
+    private _phH;
+    private _phOn;
+
+    metadata greenFlag pos 0,0;
+    public void greenFlag() {
+        // Above the pen. A pen skin is created once and inserted into the layer
+        // group at the moment of its first stroke, so a sprite made after it can
+        // still be under it -- the cursor has to say so, or the arrangement's own
+        // next repaint paints over the line.
+        Looks.goToFront();
+        Looks.hide();
+        _phOn = 0;
+        while (1) {
+            Control.wait(0);
+            Play.n += 1;
+            _phOn = 0;
+            // A page over the DAW owns the screen, and a cursor over a menu is a
+            // line through a menu. `Daw.pane` is 0 when the event list has the
+            // room instead of the arrangement: there is nothing to point at.
+            // ... and neither an open menu nor a question: a menu is a panel
+            // over the picture and a dialog is a screen over everything, and a
+            // line drawn through either is a line drawn through text. The
+            // sprite is above the pen, so it cannot be painted over -- it has to
+            // be told to go away.
+            if (Daw.on == 1 && Daw.pane == 1 && Song.notes > 0 && Home.open == 0 && Set.open == 0 && Daw.viewSpan > 0 && Daw.help == 0 && Daw.menu == 0 && Daw.open == 0) {
+                _phX = Daw.side + 8 + (Tick.tick - Daw.viewAt) * (Daw.laneR - Daw.side - 8) / Daw.viewSpan;
+                if (_phX >= Daw.side + 8 && _phX <= Daw.laneR) {
+                    _phOn = 1;
+                }
+            }
+            if (_phOn == 1) {
+                _phH = Screen.h - 20 - (Daw.bar + 26);
+                if (_phH < 4) {
+                    _phH = 4;
+                }
+                Looks.setSize(_phH / 270 * 100);
+                _phY = Screen.h / 2 - ((Daw.bar + 26) + _phH / 2);
+                Motion.setXY(_phX - Screen.w / 2, _phY);
+                Looks.show();
+                Play.drawn += 1;
+            } elif (Play.drawn > 0) {
+                Looks.hide();
+                Play.drawn = 0;
+            }
+        }
+    }
+}

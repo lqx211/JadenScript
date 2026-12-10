@@ -37,16 +37,34 @@ private _ch;
 private _semis;
 private _vel;
 private _vol;
+private _lvl;                      // the meter's level, 0..127
 private _pan;
 private _pitch;
 private _gen;
+private _step;                     // the release ramp's step counter
+private _rel;                      // and the fraction of it still to go
 private _dur;                      // seconds this slot's audio lasts, 0 = no retrigger
+private _tail;                     // seconds of this note's own sample, for a drum
+private _relSpan;                  // seconds the release ramp covers
+private _perc;                     // 1 when the channel is the drum kits
+private _beats;                    // a drum's ring, in beats, for SCRATCH mode
+private _s;                        // the slot index the tail is read for
 private _left;                     // seconds of note left, for the retrigger wait
 private _done = 0;                 // a voice starts sounding. It must be declared
                                    // here: the first `=` in the file sets the initial
                                    // value, so `_done = 1` at the note's end would
                                    // make every clone *born* finished -- and the
                                    // retune handler skips finished voices.
+
+// Seconds of the slot this note plays, from the bank's own table. 0 when the
+// slot has no entry (a song baked against a bank this build does not carry).
+private void noteTail() {
+    _tail = 0;
+    _s = Player.EvSlot.get(_i) + 0;
+    if (_s >= 0 && VoiceSecs.length() > _s) {
+        _tail = VoiceSecs.get(_s + 1) + 0;
+    }
+}
 
 metadata whenCloned pos 0,-600;
 public void whenCloned() {
@@ -64,6 +82,15 @@ public void whenCloned() {
     _ch = Player.EvChan.get(_i) + 1;
     _semis = Player.EvSemis.get(_i) * 10;   // Scratch's pitch unit is a tenth of a semitone
     _vel = Player.EvB.get(_i);
+    // Resolved here, before anything reads the mix: a drum is mixed at
+    // `Piano.drumGain` and rings for its sample instead of its note, and both
+    // decisions are made further down. Computing it late meant the note started
+    // at the melodic level and dropped to the drum one on the first retune --
+    // a level change in the middle of every hit.
+    _perc = 0;
+    if (Mix.perc.length() >= _ch) {
+        _perc = Mix.perc.get(_ch) + 0;
+    }
 
     // SCRATCH sound mode: the music extension plays this note instead of the
     // sample bank. It has to happen *here*, in the clone's own thread, and that
@@ -79,9 +106,20 @@ public void whenCloned() {
         // silently ignored in this mode. Pan and pitch do not: the extension
         // already chose the instrument and the pitch, so a PITCH effect on top
         // would tune the note twice.
-        if (Player.EvChan.get(_i) == 9) {
-            Sound.setVolume(_vel / 127 * (_vel / 127) * (Mix.master / 100) * 100);
-            Music.midiPlayDrum(Player.EvA.get(_i), Player.EvLen.get(_i) * Tick.rest);
+        if (_perc == 1) {
+            Sound.setVolume(_vel / 127 * (_vel / 127) * (Mix.master / 100) * 100 * Piano.drumGain);
+            // A drum rings for as long as its sample, not for as long as the
+            // file holds the key: a percussion note is a few ticks, and "play
+            // drum for 1/8 of a beat" stops every hit a tenth of the way in --
+            // a kick becomes a click and a crash a closed hat. `_tail` is the
+            // slot's own audio length; it is read again below for the sample
+            // path, so it is computed here first.
+            noteTail();
+            _beats = _tail * Player.midiSpeed / 60;
+            if (_beats < Player.EvLen.get(_i) * Tick.rest) {
+                _beats = Player.EvLen.get(_i) * Tick.rest;
+            }
+            Music.midiPlayDrum(Player.EvA.get(_i), _beats);
         } else {
             // `midiSetInstrument` takes a **one-based** MIDI instrument number:
             // it subtracts 1 and then maps through its GM table
@@ -90,7 +128,11 @@ public void whenCloned() {
             // table, wrapped to the *last* instrument and played the Synth Pad
             // oscillator instead of a piano. Hence the `+ 1`.
             Music.midiSetInstr(Mix.prog.get(_ch) + 1);
-            Sound.setVolume(_vel / 127 * (_vel / 127) * (Mix.master / 100) * 100);
+            _vol = _vel / 127 * (_vel / 127) * (Mix.master / 100) * 100 * Piano.noteGain;
+            if (_vol > 100) {
+                _vol = 100;
+            }
+            Sound.setVolume(_vol);
             Music.playNote(Player.EvA.get(_i), Player.EvLen.get(_i) * Tick.rest);
         }
         if (Player.voices > 0) {
@@ -137,6 +179,14 @@ public void whenCloned() {
     if (_end < Tick.tick + 1) {
         _end = Tick.tick + 1;
     }
+    // Percussion: the note is a key press, and the hit rings for its own audio.
+    // Ending it with the note (or ramping it there) is what made a drum sound
+    // like a different drum -- chopped to a fifth of a second, a kick is a
+    // click and a crash is a closed hat.
+    _tail = 0;
+    if (_perc == 1) {
+        noteTail();
+    }
     // Wait for the note's end -- and while waiting, keep the sound alive.
     //
     // A sample is finite and Scratch cannot loop one: `Sound.playSound` on a
@@ -167,6 +217,43 @@ public void whenCloned() {
     if (VoiceDur.length() > Player.EvSlot.get(_i)) {
         _dur = VoiceDur.get(Player.EvSlot.get(_i) + 1) + 0;
     }
+    // BLACK MIDI mode: the note is sounded and left alone. No retrigger (a
+    // dense file's notes are short and the re-articulation is inaudible under
+    // the next hundred), and no release ramp below -- the cost of both is a
+    // thread step per note per step of the ramp, which is exactly what a
+    // hundred notes a second cannot pay.
+    if (Player.black == 1) {
+        _dur = 0;
+    }
+    if (_perc == 1 && Player.black == 0) {
+        // The fade is the tail of the sample, so the wait stops that much early:
+        // a cymbal's own tail is still going when the audio runs out, and
+        // stopping it there is the click this fade is for. It is
+        // `Piano.drumFade`, not the note ramp: a hit is a quarter of a second
+        // long, so 0.18 s of fade would take the body out of the drum and leave
+        // a thump. Half the sample is the most the fade may ever take, so even a
+        // metronome click keeps half of itself at full level.
+        //
+        // Wall clock, because the sample's length is a wall-clock length. Steps
+        // of 50 ms, and the same guards as the melodic wait so a new song (or a
+        // stolen voice) still ends the clone.
+        _relSpan = Piano.drumFade;
+        if (_relSpan > _tail * 0.5) {
+            _relSpan = _tail * 0.5;
+        }
+        _tail -= _relSpan;
+        if (_tail < 0) {
+            _tail = 0;
+        }
+        while (_tail > 0 && Tick.active == 1 && Tick.gen == _gen && Voice.off.get(_v) == _off) {
+            _left = _tail;
+            if (_left > 0.05) {
+                _left = 0.05;
+            }
+            Control.wait(_left);
+            _tail -= _left;
+        }
+    } else {
     while (Tick.tick < _end && Tick.active == 1 && Tick.gen == _gen && Voice.off.get(_v) == _off) {
         // Seconds of note left, and the shorter of that and what the audio can
         // still give. `Tick.seconds` is the current tick's length, so a tempo
@@ -186,6 +273,7 @@ public void whenCloned() {
             Sound.playSound(join("s", Player.EvSlot.get(_i)));
         }
     }
+    }
 
     _done = 1;                     // no longer a voice: `retune` must not raise it
     // Fade the note out, then drop the clone. It has to fade *to zero*, not to
@@ -198,9 +286,39 @@ public void whenCloned() {
     // sample (~1.5 s sustain + 1 s decay here) and the mix would turn to mush.
     // Setting it to 0 leaves the player running silently until the sample is
     // over; the next note on that slot stops it anyway.
-    // Two steps rather than one so the cut is a fade, not a click.
-    Sound.setVolume(_vol * 0.5);
-    Control.wait(0.012);
+    // A ramp, not a cut: `Piano.releaseSteps` steps over `Piano.releaseTime`
+    // seconds, following a square curve so the first steps are large and the
+    // last ones tiny -- the shape of a damper, and the shape that hides a click.
+    // Two steps (the old version) was audibly a click on a soft note; the step
+    // count is what a faster machine buys, and it is a settings-page value
+    // (`Piano.releaseSteps`) so it can be traded back for speed.
+    //
+    // The sound is still left playing at zero afterwards (there is no
+    // per-target stop), but a ramp to zero is what makes the *end* of the note
+    // sound like a release instead of a chop.
+    // In black mode the release is the one-block cut this voice always had: the
+    // ramp is the *quality* of an ordinary song, and a file with a hundred
+    // thousand notes in it is not listening for it.
+    if (Player.black == 1) {
+        // Black mode is the one-block cut this voice always had, for drums as
+        // well: the ramp is the *quality* of an ordinary song, and a file with a
+        // hundred thousand notes in it is not listening for it.
+        Sound.setVolume(0);
+        Control.wait(0.012);
+    } else {
+        // The span the ramp covers: a note's own release time, or the short tail
+        // a drum is given above.
+        if (_perc == 0) {
+            _relSpan = Piano.releaseTime;
+        }
+        _step = 1;
+        while (_step <= Piano.releaseSteps) {
+            _rel = 1 - _step / Piano.releaseSteps;
+            Sound.setVolume(_vol * _rel * _rel);
+            Control.wait(_relSpan / Piano.releaseSteps);
+            _step += 1;
+        }
+    }
     Sound.setVolume(0);
     // Guarded: `prepare()` zeroes the count for a new song while old clones are
     // still winding down, and their decrement would take it below zero.
@@ -209,6 +327,57 @@ public void whenCloned() {
     }
     Control.deleteThisClone();
 }
+
+    // The reader stopped the song: silence, now.
+    //
+    // A voice is parked in a wall-clock `wait` for the length of its note, and
+    // the loop around that wait only tests `Tick.active` when it comes back -- so
+    // stopping the clock leaves a chord ringing for as long as its longest note.
+    // A broadcast starts a *thread* in the clone instead of waiting for one, and
+    // that is the only way to reach a note in the middle of its wait: take the
+    // volume down, hand the id back, and let the clone go.
+    //
+    // The fade is the note's own release, shortened. A cut is a click, and a
+    // reader pressing "stop" is not asking for a click.
+    metadata playerStop pos 0,-700;
+    public void playerStop() { // hook: broadcast playerStop
+        if (_i == 0 || _done == 1 || Set.sound == 1) {
+            Control.stopThisScript();      // the original sprite, or a spent voice
+        }
+        _done = 1;                         // `retune` must not raise it again
+        _step = 1;
+        while (_step <= 4) {
+            _rel = 1 - _step / 4;
+            Sound.setVolume(_vol * _rel * _rel);
+            Control.wait(Piano.releaseTime / 16);
+            _step += 1;
+        }
+        Sound.setVolume(0);
+        if (Player.voices > 0) {
+            Player.voices -= 1;
+        }
+        Control.deleteThisClone();
+    }
+
+    // "All notes off", for the key that exists because something is stuck. The
+    // difference from `playerStop` is the fade: a stop is a performance ending
+    // and a fade is what a performance ending sounds like, while a panic is the
+    // reader saying a note is hanging and they want it gone *now*. So the volume
+    // goes straight to zero -- the only handle a voice has on its own sound,
+    // since deleting a clone does not dispose its audio players -- and the clone
+    // goes with it.
+    metadata panic pos 0,-780;
+    public void panic() { // hook: broadcast panic
+        if (_i == 0 || _done == 1) {
+            Control.stopThisScript();      // the original sprite, or a spent voice
+        }
+        _done = 1;
+        Sound.setVolume(0);
+        if (Player.voices > 0) {
+            Player.voices -= 1;
+        }
+        Control.deleteThisClone();
+    }
 
     // Received by every clone of this sprite, once per frame at most, and only
     // while the mix is changing. `_i` is 0 on the original sprite, which is not
@@ -247,15 +416,40 @@ public void whenCloned() {
         // -- squaring the master would make every setting below 100 quieter
         // than it says.
         _vol = _vel / 127 * (_vel / 127) * (Mix.vol.get(_ch) / 127) * (Mix.expr.get(_ch) / 127) * (Mix.master / 100) * 100;
+        // The two trims: a kit sits under the mix, a melodic note is lifted
+        // into it. Both are applied to the mixed level, so neither one changes
+        // the shape of the dynamics.
+        if (_perc == 1) {
+            _vol = _vol * Piano.drumGain;
+        } else {
+            _vol = _vol * Piano.noteGain;
+        }
+        if (_vol > 100) {
+            _vol = 100;
+        }
+        // The meter, in MIDI's own units: the level a note asked for, as the
+        // strip's bar draws it. The mix is 0..100 and a controller is 0..127, so
+        // this is the same number a reader would see in a sequencer's channel
+        // strip -- and 0x6f, where the bar turns amber, is 111 here.
+        _lvl = Operators.round(_vol * 127 / 100);
+        if (_lvl > 127) {
+            _lvl = 127;
+        }
+        Mix.lvl.set(_ch, _lvl);
+        if (Mix.lvlD.get(_ch) < _lvl) {
+            Mix.lvlD.set(_ch, _lvl);
+        }
         // Clamped because the engine clamps anyway (pan to +/-100, pitch to
         // +/-3600 tenths outside turbo mode) and clamping here is what makes the
         // page's own limits the ones a reader can see.
-        _pan = Mix.pan.get(_ch) + Mix.masterPan;
+        _pan = Mix.pan.get(_ch) * 100 / 64 + Mix.masterPan;
         if (_pan > 100) {
             _pan = 100;
         }
         if (_pan < -100) {
             _pan = -100;
         }
-        _pitch = _semis + Mix.bend.get(_ch) + Mix.masterPitch;
+        // The trim is in semitones and the sum is in tenths, because bend and
+        // `masterPitch` are: two semitones of a pitch wheel is twenty.
+        _pitch = _semis + Mix.bend.get(_ch) + Mix.masterPitch + Mix.pitch.get(_ch) / 409.6;
     }

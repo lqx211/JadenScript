@@ -14,6 +14,7 @@ from . import __version__, html, include, lints, ui
 from .codegen import DEFAULT_OBF_FLATTEN, DEFAULT_OBF_POOLS, Codegen
 from .gtm_blocks import GTM_EXTENSION
 from .keysim_blocks import KEYSIM_EXTENSION
+from .penplus_blocks import PENPLUS_EXTENSION
 from .lexer import tokenize
 from .parser import Parser
 from .sb3 import build_project_dict, sb3_bytes, write_project_json, write_sb3
@@ -245,6 +246,66 @@ def cmd_tokens(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_minify(args: argparse.Namespace) -> int:
+    """Shrink a .sb3 / project.json in place of rewriting the source."""
+    import zipfile
+
+    from .minify import JSON_LIMIT, check_project, encoded_size, minify_project
+
+    source_path = Path(args.source)
+    raw = source_path.read_bytes()
+    assets: dict[str, int] = {}
+    if raw[:2] == b"PK":
+        with zipfile.ZipFile(source_path) as archive:
+            names = archive.namelist()
+            if "project.json" not in names:
+                _err(ui.failure("this zip has no project.json"))
+                return EXIT_FAILED
+            data = json.loads(archive.read("project.json"))
+            assets = {
+                name: archive.getinfo(name).file_size
+                for name in names if name != "project.json"
+            }
+    else:
+        data = json.loads(raw)
+
+    report = minify_project(data, assets)
+    issues = check_project(data)
+    for issue in issues:
+        _err(ui.format_diagnostic(issue, None, source_path.name))
+    if issues:
+        _err(ui.failure("the rewrite left a dangling reference; nothing written"))
+        return EXIT_FAILED
+
+    output = Path(args.output or source_path.with_name(
+        source_path.stem + "-min" + source_path.suffix))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    if source_path.suffix == ".json":
+        output.write_text(payload, encoding="utf-8")
+    else:
+        with zipfile.ZipFile(source_path) as archive, \
+                zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as out:
+            out.writestr("project.json", payload)
+            for name in archive.namelist():
+                if name != "project.json":
+                    out.writestr(name, archive.read(name))
+
+    print(ui.success(f"Minified {ui.THEME.paint(str(output), ui.THEME.bold)}"))
+    print(_stats([
+        ("project.json", f"{report.before:,} -> {ui.count(report.after)}"),
+        ("saved", f"{100 * report.saved / max(1, report.before):.1f}%"),
+        ("ids", ui.count(report.ids)),
+        ("fields", ui.count(report.fields)),
+    ]))
+    for line in report.size_verdict():
+        print("  " + line)
+    if args.require and report.over_limit():
+        _err(ui.failure("over Scratch's limit: this project cannot be shared as it stands"))
+        return EXIT_FAILED
+    return EXIT_OK
+
+
 def cmd_decompile(args: argparse.Namespace) -> int:
     from .decompile import decompile
     from .sb3_read import load_sb3
@@ -366,6 +427,14 @@ def cmd_build(args: argparse.Namespace) -> int:
                 "unsandboxed player for the camera and WebGL); drop the gtm calls "
                 "for a scratch build, or build without --target scratch"
             )
+        if "SCRATCH" in defines and PENPLUS_EXTENSION in project.extensions:
+            fatal = True
+            codegen.diagnostics.append(
+                "0:0: E0091 PenPlus is the Pen+ extension, which draws through "
+                "WebGL on the pen layer; Scratch cannot load a custom extension, "
+                "so drop the PenPlus calls for a scratch build, or build without "
+                "--target scratch"
+            )
         if "SCRATCH" in defines and KEYSIM_EXTENSION in project.extensions:
             fatal = True
             codegen.diagnostics.append(
@@ -409,10 +478,11 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     output = Path(args.output or source_path.with_suffix(".sb3"))
     if args.project_json:
-        path = write_project_json(project, output.with_suffix(".json"))
-        payload = sb3_bytes(project) if args.html else b""
+        path = write_project_json(project, output.with_suffix(".json"),
+                                  minify=args.minify)
+        payload = sb3_bytes(project, minify=args.minify) if args.html else b""
     else:
-        path, _data = write_sb3(project, output)
+        path, _data = write_sb3(project, output, minify=args.minify)
         payload = Path(path).read_bytes() if args.html else b""
     html_path = None
     hosted = None
@@ -447,6 +517,16 @@ def cmd_build(args: argparse.Namespace) -> int:
     took_total = time.perf_counter() - spinner.started
 
     stats = _project_stats(project)
+    # What Scratch will say about it. Its limit is on the *uncompressed*
+    # project.json and on each asset, and a project that cannot be shared should
+    # hear that at build time rather than at upload time.
+    size_report = None
+    if args.minify or args.minify_require:
+        from .minify import JSON_LIMIT, encoded_size
+
+        with_data = _data if not args.project_json else json.loads(Path(path).read_text())
+        largest = max((len(payload) for payload in project.assets.values()), default=0)
+        size_report = (encoded_size(with_data), largest)
     print(ui.success(f"Compiled {ui.THEME.paint(str(path), ui.THEME.bold)}"))
     print(_stats([
         ("blocks", ui.count(stats["blocks"])),
@@ -457,6 +537,24 @@ def cmd_build(args: argparse.Namespace) -> int:
     if project.extensions:
         print(f"  {ui.muted('extensions ')}"
               f"{ui.THEME.paint(', '.join(project.extensions), ui.THEME.magenta)}")
+    if size_report is not None:
+        from .minify import ASSET_LIMIT, JSON_LIMIT
+
+        json_bytes, largest = size_report
+        for label, value, limit in (("project.json", json_bytes, JSON_LIMIT),
+                                    ("largest asset", largest, ASSET_LIMIT)):
+            state = "OK" if value <= limit else "OVER"
+            ink = ui.THEME.green if state == "OK" else ui.THEME.red
+            print(f"  {ui.muted(f'{label:<14}')}"
+                  f"{ui.THEME.paint(f'{value:,}', ui.THEME.bold)} "
+                  f"{ui.muted(f'(Scratch limit {limit:,})')} "
+                  f"{ui.THEME.paint(state, ink, ui.THEME.bold)}")
+        if json_bytes > JSON_LIMIT or largest > ASSET_LIMIT:
+            if args.minify_require:
+                _err(ui.failure("over Scratch's sharing limit; --minify-require asks "
+                                "for a failure here"))
+                return EXIT_FAILED
+            print(ui.muted("            Scratch will refuse to share this as it stands"))
     if html_path is not None:
         size = html_path.stat().st_size
         note = "extensions next to the page" if hosted else "self-contained"
@@ -637,6 +735,12 @@ def build_parser() -> argparse.ArgumentParser:
                        help="run every custom block without screen refresh")
     build.add_argument("--project-json", action="store_true",
                        help="write project.json instead of a zipped .sb3")
+    build.add_argument("--minify", action="store_true",
+                       help="shrink project.json: short ids, no default fields (see "
+                            "docs/MINIFY.md). The project loads and runs the same")
+    build.add_argument("--minify-require", action="store_true",
+                       help="with --minify: fail the build when project.json or any "
+                            "asset is over Scratch's sharing limit")
     build.add_argument("--html", action="store_true",
                        help="also write a standalone HTML file (TurboWarp Packager; "
                             "needs node and `npm install`)")
@@ -758,6 +862,15 @@ def build_parser() -> argparse.ArgumentParser:
     codes.add_argument("-s", "--search", help="match a code, a title or a hint")
     _add_visual_flags(codes)
     codes.set_defaults(func=cmd_codes)
+
+    minify = sub.add_parser("minify", help="shrink an existing .sb3 / project.json",
+                            description="Rewrite a project's ids and default fields so "
+                                        "the JSON is small, without changing what it does.")
+    minify.add_argument("source")
+    minify.add_argument("-o", "--output")
+    minify.add_argument("--require", action="store_true",
+                        help="fail when the result is over Scratch's sharing limit")
+    minify.set_defaults(func=cmd_minify)
 
     features = sub.add_parser("features", help="list language feature flags")
     features.set_defaults(func=cmd_features)

@@ -49,6 +49,14 @@ CMDLINE = "console=ttyS0,115200 earlyprintk=serial,ttyS0 ignore_loglevel"
 #: will therefore find this one.
 ELF_BASE = 0x08048000
 
+#: Where the *code* begins: the segment puts the header at `ELF_BASE`, so the
+#: first byte of the flat binary is loaded at `ELF_BASE + 84`. A flat binary
+#: that says `org ELF_BASE` puts every absolute address it builds 84 bytes too
+#: low -- which is a `sys_write` from inside the ELF header and -EFAULT, and
+#: that is what `linuxinit.asm` did. One number, and a test that the other copy
+#: of it agrees.
+ELF_CODE = ELF_BASE + 52 + 32
+
 
 def elf32(code: bytes, base: int = ELF_BASE) -> bytes:
     """A flat binary as an ET_EXEC the kernel's ELF loader will accept.

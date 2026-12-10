@@ -13,7 +13,15 @@
 ; `CONFIG_DEVTMPFS_MOUNT` is not set, so the console node has to be in the
 ; image.
 
-        org     0x00000000
+        ; The ELF wrapper in `tools/mklinuxiso.py` puts one segment at
+        ; 0x08048000 with the headers *inside* it, so the first byte of this
+        ; flat binary is loaded at 0x08048054 -- 52 bytes of header and 32 of
+        ; program header later, and `mklinuxiso.ELF_CODE` is that sum. `org`
+        ; has to be that address and not the segment's, or every absolute
+        ; reference here -- `mov ecx, message` is one -- is 84 bytes low: that
+        ; is a `sys_write` from inside the ELF header, -EFAULT, and `hlt` in
+        ; ring 3 is the #GP that panicked PID 1.
+        org     0x08048054
         bits    32
 
 start:
@@ -30,7 +38,8 @@ start:
         int     0x80
 
 .hang:
-        hlt
+        ; `hlt` is privileged, and PID 1 that faults is PID 1 that panics the
+        ; kernel. A spin is what an init with nothing to do actually does.
         jmp     .hang
 
 message:        db "jsw: /init is running in ring 3", 10

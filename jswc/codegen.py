@@ -37,6 +37,7 @@ from .obfuscate import corrupt_block_positions, obfuscate_project
 from .vmprotect import protect_project
 from .extension_blocks import MICROBIT_CONSTANTS
 from .keysim_blocks import KEYSIM_EXTENSION, KEYSIM_KEYS, KEYSIM_KEY_LABELS
+from .penplus_blocks import PENPLUS_EXTENSION, menu_value as penplus_menu_value
 from . import extensions
 from .extensions import (
     ARITY_ALIASES, alias_arity, extension_arity, is_extension_opcode,
@@ -331,11 +332,13 @@ class Codegen:
             self.thread_locals = False
             self.locals_mode = "sprite"
             self.vanilla_thread_switch = True
-        # ``--enable hideObjectNames`` still works; the source spelling is
-        # normalised by the parser, this covers the command line.
-        if "hideObjectNames" in self.features:
-            self.features.add("doObfuscation")
+        # Two switches, not two spellings of one: `hideObjectNames` renames the
+        # project's names and changes nothing else, `doObfuscation` does that and
+        # then hides the rest (decoys, string pools, integer constants, state
+        # machines). The heavy one is a superset, so a build asking for both
+        # only runs it once.
         self.obfuscating = "doObfuscation" in self.features
+        self.hide_names = "hideObjectNames" in self.features
         #: First broadcast whose name is an expression: obfuscation renames
         #: every message, so this one can never be found again.
         self._computed_broadcast: A.Expr | None = None
@@ -748,6 +751,24 @@ class Codegen:
                     self._computed_broadcast,
                     "W0023",
                     "a broadcast name built at runtime cannot survive obfuscation",
+                )
+        elif self.hide_names:
+            # The rename pass on its own: no pool, no decoys, no flattening, no
+            # scrub -- so the block set, the literals in their slots and the
+            # control flow come out exactly as they went in.
+            obfuscate_project(
+                self.project,
+                pool=None,
+                junk=0,
+                flatten=0,
+                scrub=False,
+                corrupt=False,
+            )
+            if self._computed_broadcast is not None:
+                self.diag(
+                    self._computed_broadcast,
+                    "W0023",
+                    "a broadcast name built at runtime cannot survive the rename",
                 )
         self.project.normalize()
         # After normalize, so blocks added by a later pass (vmProtect's runtime,
@@ -4126,12 +4147,26 @@ class Codegen:
                     value = Lit(O.TEXT, "_" + str(value.value))
             if menu == "KEYS" and extension.extension == KEYSIM_EXTENSION and isinstance(value, Lit):
                 value = Lit(O.TEXT, self._key_sim_key(value.value, node))
-            if menu:
+            if menu and extension.extension == PENPLUS_EXTENSION and isinstance(value, Lit):
+                # `squareSet("rotation", 45)`: the dropdown stores "2", and a
+                # name the table does not know is left as it was -- it is
+                # either the codepoint itself or a name from the project.
+                value = Lit(O.TEXT, penplus_menu_value(menu, value.value))
+            if menu and isinstance(value, Lit):
                 menu_block = self._new(f"{extension.extension}_menu_{menu}")
                 menu_block.shadow = True
                 menu_block.parent = block.id
-                menu_block.set_field(menu, value.value if isinstance(value, Lit) else "")
+                menu_block.set_field(menu, value.value)
                 block.set_input(name, ShadowRef(menu_block))
+            elif menu:
+                # A menu whose value is only known at run time: an extension
+                # menu is an *input*, so the VM evaluates whatever is in it --
+                # `acceptReporters` is the editor's permission, not the
+                # runtime's. Emitting the empty dropdown instead (which this
+                # did) threw the argument away and left a block that quietly
+                # did the wrong thing; `_check_eval` above has already warned
+                # about the silent-name lookup.
+                block.set_input(name, self._as_input(value, O.TEXT))
             else:
                 prim = O.BOOLEAN if arg_type == "BOOLEAN" else (
                     O.TEXT if arg_type in ("STRING", "MATRIX") else O.MATH_NUM

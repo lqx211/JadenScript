@@ -2,14 +2,13 @@
 //
 // A published Scratch project cannot read a file, so the only way in is text the
 // user hands over at run time: `ask` shows an input box, and what is typed into
-// it is the song. The format is a **Base64 MIDI file** -- 4 characters carry 3
-// bytes, all of them ASCII, so a copy and paste cannot mangle it.
+// it is the song, as a **hex** MIDI file (see `decode` for why not Base64).
 //
 // An empty answer means "play the one that is built in": those lists were
 // compiled with the project and are already the event stream, so this script
 // only has to leave them alone.
 //
-// The parse is three passes, and that is what makes it possible in blocks at
+// The load is four passes, and that is what makes it possible in blocks at
 // all -- none of them re-reads data that changed under it:
 //
 //   1. text  -> bytes              `Load.data`, one byte per item
@@ -17,13 +16,17 @@
 //                                  order (which a MIDI interleaves by track)
 //   3. events -> one index per tick  a counting sort, because `dispatch` walks
 //                                  the stream in tick order
+//   4. the sorted stream -> voice ids and sample slots, in tick order, because
+//      a program change at a tick has to beat a note written before it in the
+//      file, and two notes that sound together need two different slots
 //
 // Every step is `// warp`: a pass over a file must not be interrupted by a
 // frame, or the clock would read half-filled lists.
 //
-// The scale is the same one that bounds a built project -- 300 clones, and a
-// file a person is willing to paste. A few thousand notes parses in about a
-// second; a black MIDI with millions of notes is a build, not a paste.
+// The player carries 1200 voices. A note past that budget still becomes an
+// event (voice -1) and a row in `Note.*`, so a dense black MIDI keeps its art
+// and its note count even where it cannot keep its sound. A file with millions
+// of notes is still a build, not a paste: the lists themselves are the cost.
 
 loader: x=0, y=0, size=100, direction=90, show=0;
 class loader {
@@ -56,11 +59,81 @@ class loader {
     private _sprite;
     private _slot;
     private _packed;
+    private _rkLo;                     // the bank run table's search
+    private _rkHi;
+    private _rkMid;
+    private _rk;
+    private _rkLen;
     private _bank;
-    private _program;
+    private _perc;                     // 1 when the channel's page is the drums
+    private _msb;                      // its CC0, the bank select's high half
+    private _lsb;                      // and CC32, the low one
+    private _page;                     // the bank page those two reach
+    private _prog;                     // the program, once the kit table had its say
+    private _pair;                     // a page's own (CC0, CC32), for the lookup
     private _on;
     private _mc;                       // the table cell a text byte lands on
     private _tend;                     // the end of a text meta, which is not a track's end
+    private _ped;                      // 1 when this tick lowered the pedal
+    private _ring;                     // (channel, note), the FIFO's own key
+    private _len2;                     // a length the close-at-end pass gives a note
+    private _cl;                       // the length the pedal gave a held note
+    private _due;                      // the tick a held note's id comes back at
+    // A retrigger can put a second note on the same key before the first one
+    // has ended, so the pending note for a key is a queue of *event rows*, not
+    // one voice id. `_row` links it to the next older row of the same key.
+    private _row;
+    private _head;
+    private _old;                      // the row the pending ring pushes out
+    private _dtk;                      // a track index, for the dry run's reserve
+    private _workN;                    // rows both passes have to walk, for the slice
+    private _hue;                      // the hue a note row is coloured by
+    private _hk;                       // ... and the one being counted
+    private _hi;                       // hues the song uses
+    private _hn;                       // (and the pass's own counter)
+    private _skip;                     // the dry run's verdict on one row
+    private _ovid;                     // ... and the voice id that row was holding
+    private _tail;
+    private _next;
+    private _vid;
+    private _p;
+    private _pb;
+    private _base;
+    private _cnt;
+    private _root;
+    private _occ;
+    private _busy;
+    private _same;
+    private _cut;
+    private _shift;
+    private _far;
+    private _notIdeal;
+    private _freeIn;
+    private _key;
+    private _bestKey;
+    private _bestSlot;
+    private _bestRoot;
+    private _ideal;
+    private _j;
+    private _k;
+    private _note;
+    private _vt;                       // note-ons this tick that got a voice
+    private _pri;                      // 1 when this row is a line, not a texture
+    private _sec;                      // the song's length in seconds, for `priNps`
+    private _bpm;                      // its tempo, for the same sum
+    private _total;                    // note-ons in the file, for the line share
+    private _tracks;                   // tracks that carry any, for the same
+    private _pool;                     // voice ids this load may hand out
+    private _black;                    // 1 when the ids are planned as a black file
+    private _big;                      // 1 when the file itself is past `blackNotes`
+    private _ans;                      // an answer, and a cursor in `compact`
+    private _n;                        // rows in the note table
+    private _keep;                     // ... and how many survive the filter
+    private _end;                      // where a row's key is held to
+    private _k;                        // the key of the row being filtered
+    private _gone;                     // 1 when a row is covered
+    private _trk;                      // the channel of the row being filtered
+    private _fre;                      // the pool's tail, where an id is taken
 
     // -- 1. text -> bytes -------------------------------------------------
 
@@ -184,34 +257,6 @@ class loader {
         }
     }
 
-    // The sample a note plays: the bank's own table, indexed by (kit, program,
-    // note) -- the same lookup the build-time converter does, which a project
-    // parsing after load cannot do for itself.
-    private void pianoLookup() { // warp
-        _program = Load.prog.get(_chan + 1) + 0;
-        _bank = 0;
-        if (_chan == 9) {
-            _bank = 1;                           // channel 10 is the drum kit
-        }
-        _at = (_bank * 128 + _program) * 128 + _a + 1;
-        _packed = Bank.voice.get(_at) + 0;
-        // -1 is "this preset has no sample for this note at all" -- a drum kit
-        // outside its range. Slot 0 is a real sample, so 0 cannot say that, and
-        // a fake index would play the wrong sound at the wrong pitch.
-        _sprite = -1;
-        _slot = 0;
-        _semis = 0;
-        if (_packed >= 0) {
-            _sprite = Operators.math("floor", _packed / 100000);
-            _slot = _packed % 100000;
-        }
-        // Read now: the caller reuses `_at` for the pending-voice table, and a
-        // correction taken from *that* index is a sample it does not belong to.
-        if (_packed >= 0) {
-            _semis = Bank.semis.get(_at) + 0;
-        }
-    }
-
     // One event at the cursor. `_kind` is what the player will see, or -1 for
     // something the player does not model and only has to skip.
     private void event() { // warp
@@ -256,12 +301,18 @@ class loader {
             _a = _byte;
             if (_ctrl == 7) {
                 _kind = 4;
+            } elif (_ctrl == 1) {
+                _kind = 8;                       // the modulation wheel
             } elif (_ctrl == 10) {
                 _kind = 5;
             } elif (_ctrl == 64) {
                 _kind = 7;
             } elif (_ctrl == 11) {
                 _kind = 9;
+            } elif (_ctrl == 0) {
+                _kind = 10;                      // bank select, MSB
+            } elif (_ctrl == 32) {
+                _kind = 11;                      // bank select, LSB
             }
         } elif (_type == 12) {
             byte();
@@ -333,56 +384,87 @@ class loader {
             _kind = -1;
         }
         if (_kind == 0) {
-            // A voice id off the free list. The note-off has to find the same
-            // clone, and two notes that overlap must not share an id, so ids are
-            // handed out and returned rather than derived.
-            _id = -1;
-            if (Load.free.length() > 0) {
-                _id = Load.free.get(1) + 0;
-                Load.free.delete(1);
-                pianoLookup();
-                if (_sprite < 0) {
-                    // The preset has no sample for this note. Hand the voice
-                    // back and emit nothing: a dropped note-on takes its
-                    // note-off with it (the pending table never sees it), which
-                    // is exactly what the free list running dry already does.
-                    Load.free.add(_id);
-                } else {
-                    _at = _chan * 128 + _a + 1;
-                    Load.pendV.set(_at, _id + 1);
-                    Load.pendA.set(_at, Load.bk.length() + 1);
-                    Load.ba.add(Operators.round(_tick * Load.scale));
-                    Load.bk.add(0);
-                    Load.bc.add(_chan);
-                    Load.bn.add(_a);
-                    Load.bg.add(_b);
-                    Load.bv.add(_id);
-                    Load.bl.add(0);
-                    Load.bs.add(_sprite);
-                    Load.bo.add(_slot);
-                    Load.bm.add(_semis);
-                    Load.notes += 1;
+            // The note is only paired here: its length is what this pass can
+            // know. The sample, the slot and the voice id are chosen later,
+            // from the tick-sorted stream, because a program change at the
+            // same tick -- or a controller in a later track -- has to be read
+            // in tick order. Choosing them here used to make a note at a
+            // program change resolve against the *previous* program, which
+            // played the right key with the wrong transpose.
+            //
+            // The pending note for a key is a queue, not one entry. A retrigger
+            // before the first note-off used to overwrite the older note here,
+            // which left its id on no queue at all: the id leaked, the note's
+            // length stayed 0, and a song with thousands of retriggers drained
+            // the 1200-voice pool until every later note was dropped. The row
+            // is the queue entry, so a note-off always returns exactly one id.
+            _row = Load.bk.length() + 1;
+            _at = _chan * 128 + _a + 1;
+            // Every note-on is kept here, even a repeated placement or one a
+            // filter will refuse to sound: this pass builds the *score*, and
+            // what to do with a crowded tick is `arrange`'s question (see
+            // `Player.filter`). Dropping rows here used to be how the picture
+            // lost art that the keyboard still showed.
+            _pn = Load.pendN.get(_at) + 0;
+            if (_pn >= Load.pendK) {
+                // The ring is full: the oldest pending note of this key is
+                // pushed out by the newest. `pendK` is wide enough that a real
+                // file never gets here (Pi.mid's worst key holds 52 at once),
+                // so this is the last resort -- and it still has to end the note
+                // it evicts, because that row's note-off will now be paired with
+                // a *later* note-on and the row itself would stay at length 0,
+                // which is a click rather than the note that was written.
+                _pos = (_at - 1) * Load.pendK + (Load.pendH.get(_at) - 1) + 1;
+                _old = Load.pendQ.get(_pos) + 0;
+                if (_old > 0) {
+                    _len = Operators.round(_tick * Load.scale) - (Load.ba.get(_old) + 0);
+                    if (_len < 1) {
+                        _len = 1;
+                    }
+                    Load.bl.set(_old, _len);
                 }
+                Load.pendQ.set(_pos, _row);
+                Load.pendH.set(_at, Load.pendH.get(_at) % Load.pendK + 1);
+            } else {
+                _pos = (_at - 1) * Load.pendK + ((Load.pendH.get(_at) - 1 + _pn) % Load.pendK) + 1;
+                Load.pendQ.set(_pos, _row);
+                Load.pendN.set(_at, _pn + 1);
             }
+            Load.ba.add(Operators.round(_tick * Load.scale));
+            Load.bk.add(0);
+            Load.bc.add(_chan);
+            Load.bn.add(_a);
+            Load.bg.add(_b);
+            Load.bv.add(-1);
+            Load.bl.add(0);
+            Load.bs.add(0);
+            Load.bo.add(0);
+            Load.bm.add(_track);
+            Load.notes += 1;
         } elif (_kind == 1) {
             _at = _chan * 128 + _a + 1;
-            _v = Load.pendV.get(_at) + 0;
-            if (_v > 0) {
-                _id = _v - 1;
-                Load.pendV.set(_at, 0);
+            _head = 0;
+            _pn = Load.pendN.get(_at) + 0;
+            if (_pn > 0) {
+                _pos = (_at - 1) * Load.pendK + (Load.pendH.get(_at) - 1) + 1;
+                _head = Load.pendQ.get(_pos) + 0;
+            }
+            if (_head > 0) {
+                _id = Load.bv.get(_head) + 0;
+                Load.pendH.set(_at, Load.pendH.get(_at) % Load.pendK + 1);
+                Load.pendN.set(_at, _pn - 1);
                 if (_id >= 0) {
                     Load.free.add(_id);
                 }
-                _on = Load.pendA.get(_at) + 0;
-                if (_on > 0) {
-                    // A note never lasts nothing: the keyboard fades a lit key by
+            }
+            if (_head > 0) {
+                // A note never lasts nothing: the keyboard fades a lit key by
                 // dividing by this, and a zero-length line is not drawable
-                _len = Operators.round(_tick * Load.scale) - (Load.ba.get(_on) + 0);
+                _len = Operators.round(_tick * Load.scale) - (Load.ba.get(_head) + 0);
                 if (_len < 1) {
                     _len = 1;
                 }
-                Load.bl.set(_on, _len);
-                }
+                Load.bl.set(_head, _len);
                 Load.ba.add(Operators.round(_tick * Load.scale));
                 Load.bk.add(1);
                 Load.bc.add(_chan);
@@ -390,9 +472,9 @@ class loader {
                 Load.bg.add(0);
                 Load.bv.add(_id);
                 Load.bl.add(0);
-                    Load.bs.add(0);
+                Load.bs.add(0);
                 Load.bo.add(0);
-                Load.bm.add(0);
+                Load.bm.add(_track);
             }
         } elif (_kind == 2) {
             Load.prog.set(_chan + 1, _a);
@@ -405,7 +487,7 @@ class loader {
             Load.bl.add(0);
             Load.bs.add(0);
             Load.bo.add(0);
-            Load.bm.add(0);
+            Load.bm.add(_track);
         } elif (_kind > 2) {
             Load.ba.add(Operators.round(_tick * Load.scale));
             Load.bk.add(_kind);
@@ -416,7 +498,87 @@ class loader {
             Load.bl.add(0);
             Load.bs.add(0);
             Load.bo.add(0);
-            Load.bm.add(0);
+            Load.bm.add(_track);
+        }
+    }
+
+    // The pedal-up: every note this channel is still holding gets the length the
+    // pedal gave it, and stops being held. `arrange` calls this in tick order,
+    // which is the whole reason it is not in the parse pass -- a MIDI file
+    // interleaves its tracks, so a pedal written in one track would otherwise be
+    // applied before or after the note-offs of another, and the two paths (this
+    // one and `tools/midi_to_fl2.py`, which sorts by tick first) would disagree.
+    private void pedalUp(chan, at) { // warp
+        _k = Load.holdRow.length();
+        while (_k >= 1) {
+            if (Load.holdCh.get(_k) + 0 == chan) {
+                _row = Load.holdRow.get(_k) + 0;
+                _cl = at - (Player.EvTick.get(_row) + 0);
+                if (_cl < 1) {
+                    _cl = 1;
+                }
+                Player.EvLen.set(_row, _cl);
+                // The note ends here, so its voice goes back to the pool here --
+                // the note-off that started the hold deliberately did not return
+                // it (the sound was still ringing). Forgetting it is not a local
+                // leak: the pool is 1200 ids for the whole song, so a file that
+                // pedals a few hundred notes hands out ids it never gets back,
+                // and the point where it runs dry is where *every* remaining
+                // note becomes visual-only -- silence for the rest of the song,
+                // with `Sk` climbing. Godowsky's op. 10 no. 1 did exactly that at
+                // tick ~3100.
+                //
+                // `holdSweep` is the other release point: a hold that reaches
+                // `Load.holdTicks` before the pedal lifts is closed there, and
+                // its row is off this list by the time the pedal-up arrives.
+                _vid = Player.EvVoice.get(_row) + 0;
+                if (_vid >= 0) {
+                    Load.free.add(_vid);
+                }
+                Load.holdRow.delete(_k);
+                Load.holdCh.delete(_k);
+            }
+            _k -= 1;
+        }
+    }
+
+    // The bound on a hold: a note the pedal is holding stops `Load.holdTicks`
+    // after it *started*, whether the pedal ever lifts or not, and its id comes
+    // back then instead of at the pedal-up. Without that, a file whose pedal is
+    // written down and never released holds every note to the end of the song:
+    // `AIR 鸟之诗` asks for all 3,267 of its ids in the first minutes, the pool
+    // of `Player.maxVoices` is gone by tick 4,056 and every later note is
+    // visual-only -- half way through, the song goes silent and `Sk` climbs.
+    //
+    // `Load.holdMin` is the earliest hold that can be due, so a normal song --
+    // pedal up every bar or two -- pays one comparison a tick and the sweep
+    // never runs. When it does run, the list it walks is bounded by the notes of
+    // the last `Load.holdTicks`, not by the length of the file.
+    private void holdSweep(at) { // warp
+        if (Load.holdRow.length() == 0) {
+            Load.holdMin = -1;
+            return;
+        }
+        if (Load.holdMin < 0 || at < Load.holdMin) {
+            return;
+        }
+        Load.holdMin = -1;
+        _k = Load.holdRow.length();
+        while (_k >= 1) {
+            _row = Load.holdRow.get(_k) + 0;
+            _due = (Player.EvTick.get(_row) + 0) + Load.holdTicks;
+            if (_due <= at) {
+                Player.EvLen.set(_row, _due - (Player.EvTick.get(_row) + 0));
+                _vid = Player.EvVoice.get(_row) + 0;
+                if (_vid >= 0) {
+                    Load.free.add(_vid);
+                }
+                Load.holdRow.delete(_k);
+                Load.holdCh.delete(_k);
+            } elif (Load.holdMin < 0 || _due < Load.holdMin) {
+                Load.holdMin = _due;
+            }
+            _k -= 1;
         }
     }
 
@@ -448,14 +610,13 @@ class loader {
         Load.bm = [];
         Load.free = [];
         Load.prog = [];
-        Load.pendV = [];
-        Load.pendA = [];
-        _i = 0;
-        while (_i < 2048) {
-            Load.pendV.add(0);
-            Load.pendA.add(0);
-            _i += 1;
-        }
+        // One FIFO per (channel, note), as a short list of pending rows plus a
+        // head index. A linked list of every event row would cost one list
+        // entry per note-on *and* per note-off -- 31 million entries for a
+        // 15-million-note black MIDI, which is what made a file that used to
+        // load fail to parse. A key only ever has a handful of notes pending,
+        // so these lists stay near the 1200-voice pool, not near the file.
+        qReset();
         _i = 0;
         while (_i < 16) {
             Load.prog.add(0);
@@ -554,6 +715,7 @@ class loader {
         Player.EvSprite.clear();
         Player.EvSlot.clear();
         Player.EvSemis.clear();
+        Player.EvFilt.clear();
         _i = 1;
         while (_i <= Load.bk.length()) {
             Player.EvTick.add(0);
@@ -567,6 +729,7 @@ class loader {
             Player.EvSprite.add(0);
             Player.EvSlot.add(0);
             Player.EvSemis.add(0);
+            Player.EvFilt.add(0);
             _i += 1;
         }
         // Two passes over the buffer, note-offs first: inside one tick the
@@ -587,7 +750,13 @@ class loader {
                     Player.EvB.set(_put, Load.bg.get(_i));
                     Player.EvVoice.set(_put, Load.bv.get(_i));
                     Player.EvLen.set(_put, Load.bl.get(_i));
-                    Player.EvTrk.set(_put, Load.bc.get(_i));
+                    // The *track*, not the channel: `EventTrk` is the hue the
+                    // example colours by and now also what tells a line from a
+                    // texture (`Load.trackPri`). Writing the channel here (as
+                    // this did) merged Pi.mid's three-note-a-second melody into
+                    // a channel that also carries ninety thousand accompaniment
+                    // notes, which is the one merge that must not happen.
+                    Player.EvTrk.set(_put, Load.bm.get(_i));
                     Player.EvSprite.set(_put, Load.bs.get(_i));
                     Player.EvSlot.set(_put, Load.bo.get(_i));
                     Player.EvSemis.set(_put, Load.bm.get(_i));
@@ -598,57 +767,861 @@ class loader {
         }
     }
 
-    // -- the green-flag entry ----------------------------------------------
+    // -- the runtime voice and sample allocator ---------------------------
 
-    metadata onLoad pos 0,0;
-    // The built-in song as hex, reassembled from its chunks. Only needed when
-    // the lists no longer hold it -- after a paste, "press Enter for the
-    // built-in one" has to mean something, and the parse below is the only
-    // other copy there is.
-    private void builtinText() { // warp
-        Load.text = "";
+    // The same job as `tools/midi_to_fl2.py`'s `apply_bank`, for a song parsed
+    // after the project loaded, plus the voice ids the build-time converter
+    // colours offline.
+    //
+    // Two things force this pass to exist at all:
+    //
+    //   * the sample can only be resolved in tick order. A program change at
+    //     the same tick as a note (or a controller in a later track) must win,
+    //     and `event()` sees file order, not tick order. Resolving there made
+    //     a note at a program change play the previous program's sample -- the
+    //     right key, the wrong transpose.
+    //   * scratch-audio keeps one player per sound asset per sprite: two notes
+    //     that sound together and share a slot are not polyphony, the second
+    //     one stops the first. The bank's answer -- the nearest sample for a
+    //     pitch -- is therefore only the *ideal* slot. Every note takes a slot
+    //     no other sounding note is using, preferring a free one, then a
+    //     restrike of the same note (a piano damping its own string), then the
+    //     nearest pitch, then the slot the bank would have picked, then the one
+    //     that frees soonest.
+    //
+    // Which bank the note belongs to is a *bank select* question, and a GM2
+    // file answers it with two controllers rather than a program number: CC0 =
+    // 120 with CC32 = 3 is the electronic drum kit, and a variation bank is
+    // CC0 = a bank with CC32 = the variation. `Bank.pageMsb`/`Bank.pageLsb`
+    // name the (CC0, CC32) pair that reaches each bank the font carries, and
+    // `Bank.kitMap` is the kit number -> program table, so neither rule has to
+    // be repeated in blocks here.
+    private void pageOf(ch) { // warp
+        _msb = Load.msb.get(ch) + 0;
+        _lsb = Load.lsb.get(ch) + 0;
+        // CC0 from 120 up is percussion in both GM2 (120) and XG (126, 127),
+        // and the font keeps every kit in one page: ask for that page by the
+        // value the bank was written with, not by the one the file sent.
+        //
+        // Channel 10 stays percussion whatever the bank select says. A General
+        // MIDI file opens with CC0 = 0 on *every* channel -- that is the reset,
+        // not a request to play drums melodically -- and taking it seriously
+        // moved the whole drum track onto the melodic bank, where every hit
+        // became a piano note.
+        if (_msb >= 120 || ch == 10) {
+            _msb = 120;
+        }
+        _page = -1;
+        // Exact pair first, then the base bank of the same MSB -- a file that
+        // asks for GM2's variation 1 in a font without variations plays that
+        // bank's program rather than falling silent -- then the melodic bank.
+        _pair = _msb * 128 + _lsb;
+        _k = 1;
+        while (_k <= Song.bankBanks) {
+            if ((Bank.pageMsb.get(_k) + 0) * 128 + (Bank.pageLsb.get(_k) + 0) == _pair) {
+                _page = _k - 1;
+            }
+            _k += 1;
+        }
+        if (_page < 0) {
+            _pair = _msb * 128;
+            _k = 1;
+            while (_k <= Song.bankBanks) {
+                if ((Bank.pageMsb.get(_k) + 0) * 128 + (Bank.pageLsb.get(_k) + 0) == _pair) {
+                    _page = _k - 1;
+                }
+                _k += 1;
+            }
+        }
+        if (_page < 0) {
+            _pair = 0;
+            _k = 1;
+            while (_k <= Song.bankBanks) {
+                if ((Bank.pageMsb.get(_k) + 0) * 128 + (Bank.pageLsb.get(_k) + 0) == _pair) {
+                    _page = _k - 1;
+                }
+                _k += 1;
+            }
+        }
+        if (_page < 0) {
+            _page = 0;
+        }
+        Load.page.set(ch, _page);
+        // The drum page is the one GM2 calls bank 120: its kits are chosen by
+        // number instead of by program, and a kit is one sample per key.
+        if (Bank.pageMsb.get(_page + 1) + 0 == 120) {
+            Load.perc.set(ch, 1);
+        } else {
+            Load.perc.set(ch, 0);
+        }
+    }
+
+    private void arrange() { // warp
+        // The voice ids a note may take. This is a *planning* pool, not the
+        // clone cap: `dispatch` is what decides how many may sound at once, and
+        // in black mode it says a few dozen. What the pool decides is how many
+        // notes *can* be given a voice at all -- a black MIDI's notes overlap
+        // far more than a song's, and Pi.mid exhausted a pool of 1200 within
+        // the first minute, after which every remaining note was visual only.
+        _pool = Player.maxVoices;
+        _black = 0;
+        _big = 0;
+        if (Player.EvKind.length() >= Player.blackNotes) {
+            _big = 1;
+        }
+        if (_big == 1 || Player.black == 1) {
+            _black = 1;
+            _pool = Player.blackPool;
+        }
+        Load.free = [];
+        _i = 0;
+        while (_i < _pool) {
+            Load.free.add(_i);
+            _i += 1;
+        }
+        Load.prog = [];
+        Load.msb = [];
+        Load.lsb = [];
+        Load.page = [];
+        Load.perc = [];
+        _i = 0;
+        while (_i < 16) {
+            Load.prog.add(0);
+            Load.msb.add(0);
+            Load.lsb.add(0);
+            Load.page.add(0);
+            Load.perc.add(0);
+            _i += 1;
+        }
+        // Channel 10 is percussion without a file saying so: GM1 made it the
+        // drum channel and a MIDI need never write a bank select for it. The
+        // page is then the one a synth would use -- CC0 = 120, the GM2 drum
+        // bank -- and `pageOf` falls back to the melodic page in a font with no
+        // drums at all.
+        Load.msb.set(10, 120);
         _i = 1;
-        while (_i <= Song.hex.length()) {
-            Load.text = join(Load.text, Song.hex.get(_i));
+        while (_i <= 16) {
+            pageOf(_i);
+            _i += 1;
+        }
+        // Which tracks are *lines* and which are textures, decided before a
+        // single note is voiced (see `Player.priNps`). The stream is sorted by
+        // tick, so a track's notes are spread through it and this has to be a
+        // pass of its own -- one read of a row's track per event, against the
+        // dozen the voicing pass does.
+        //
+        // The measure is notes a second over the song's own length, not a share
+        // of the file: a melody is 3,600 notes in twelve minutes (5 a second)
+        // and a texture is 150,000 (200 a second), and the ratio between them
+        // is the whole point. `Song.ticks / Tick.rest` is the song in seconds;
+        // `Tick.rest` is seconds per tick and the loader has the tempo by now.
+        Load.trackN = [];
+        Load.trackPri = [];
+        _i = 0;
+        while (_i < 128) {
+            Load.trackN.add(0);
+            Load.trackPri.add(0);
+            _i += 1;
+        }
+        _bpm = Song.tempo;
+        if (_bpm <= 0) {
+            _bpm = 120;
+        }
+        _sec = Song.ticks * Tick.rest * 60 / _bpm;
+        if (_sec <= 0) {
+            _sec = 1;
+        }
+        _total = 0;
+        _i = 1;
+        while (_i <= Player.EvKind.length()) {
+            if (Player.EvKind.get(_i) + 0 == 0) {
+                _k = Player.EvTrk.get(_i) + 0;
+                if (_k < 1) {
+                    _k = 1;
+                }
+                if (_k > 128) {
+                    _k = 128;
+                }
+                Load.trackN.set(_k, Load.trackN.get(_k) + 1);
+                _total += 1;
+            }
+            _i += 1;
+        }
+        // What counts as a line: a track carrying at most an eighth of what an
+        // average track here carries, or at most `Player.priNps` notes a
+        // second. The first is what finds a black MIDI's tune -- Pi.mid's three
+        // melodic tracks hold 3,600, 8,800 and 9,300 notes against an average
+        // of 109,000 -- and it is relative so that it does not depend on the
+        // file being enormous. The second is for a black MIDI whose bass line
+        // is slow but not small.
+        //
+        // Only a file big enough to be planned as black has lines. A song below
+        // `Player.blackNotes` never starves -- every note it asks for fits, even
+        // with black mode left on from the song before -- so nothing is marked,
+        // and a note is never given its *ideal* slot at another note's expense
+        // (two notes of one chord would share a sample and the second would cut
+        // the first, which is the bug the allocator exists to prevent).
+        _tracks = 0;
+        _i = 1;
+        while (_i <= 128) {
+            if (Load.trackN.get(_i) + 0 > 0) {
+                _tracks += 1;
+            }
+            _i += 1;
+        }
+        // Which number a note is *coloured* by, once, for the whole file -- the
+        // converter's own rule (`tools/midi_to_fl2.py`, `colour_of`): the track,
+        // because that is what separates the parts of a piano piece, and the
+        // channel when there is only one track, because a format-0 file puts
+        // everything on track 1 and every note would come out the same colour.
+        Load.hueChan = 0;
+        if (_tracks <= 1) {
+            Load.hueChan = 1;
+        }
+        if (_big == 1) {
+            _i = 1;
+            while (_i <= 128) {
+                if (Load.trackN.get(_i) + 0 > 0) {
+                    _pri = 0;
+                    if (Load.trackN.get(_i) * 8 * _tracks <= _total) {
+                        _pri = 1;
+                    } elif (Load.trackN.get(_i) / _sec <= Player.priNps) {
+                        _pri = 1;
+                    }
+                    Load.trackPri.set(_i, _pri);
+                }
+                _i += 1;
+            }
+        }
+
+        // Same short FIFOs, rebuilt over the tick-sorted stream.
+        qReset();
+        // The filter's verdicts, one per event row. A baked song has none --
+        // the converter never filtered -- so the list is grown here instead of
+        // being stored in the generated data.
+        while (Player.EvFilt.length() < Player.EvKind.length()) {
+            Player.EvFilt.add(0);
+        }
+
+        // (sprite, slot) -> the tick it frees at, and the note it is playing.
+        // 128 slots covers the piano, whose every key is its own sample.
+        Load.slotEnd = [];
+        Load.slotNote = [];
+        _i = 0;
+        while (_i < Song.bankSprites * 128) {
+            Load.slotEnd.add(0);
+            Load.slotNote.add(0);
+            _i += 1;
+        }
+        _n = Player.EvKind.length();
+        _ped = 0;
+        _i = 1;
+        while (_i <= _n) {
+            _tick = Player.EvTick.get(_i) + 0;
+            // Before this tick asks for a voice, hand back the ones whose note
+            // the pedal has held long enough (`holdSweep`). Doing it here rather
+            // than at the pedal-up is what keeps a stuck pedal from eating the
+            // pool: the ids come back while the song is still playing.
+            holdSweep(_tick);
+            // The tick's instrument choice first: its bank select and its
+            // program change, in one pass because neither disturbs the other
+            // -- the bank names the page, the program a slot inside it -- and
+            // a note written at the same tick belongs to whatever the two of
+            // them end up saying.
+            _j = _i;
+            while (_j <= _n && Player.EvTick.get(_j) + 0 == _tick) {
+                _kind = Player.EvKind.get(_j) + 0;
+                if (_kind == 2) {
+                    Load.prog.set(Player.EvChan.get(_j) + 1, Player.EvA.get(_j) + 0);
+                } elif (_kind == 10) {
+                    Load.msb.set(Player.EvChan.get(_j) + 1, Player.EvA.get(_j) + 0);
+                    pageOf(Player.EvChan.get(_j) + 1);
+                } elif (_kind == 11) {
+                    Load.lsb.set(Player.EvChan.get(_j) + 1, Player.EvA.get(_j) + 0);
+                    pageOf(Player.EvChan.get(_j) + 1);
+                } elif (_kind == 7) {
+                    // The sustain pedal. Down: every note-off this channel gets
+                    // from here is a key coming up under a held pedal, so the
+                    // pedal decides where the note ends, not the key. Up: the
+                    // notes it was holding get their length now.
+                    //
+                    // This is the heart of the thing: the *converter* expands
+                    // the pedal when a song is baked, and a pasted song used to
+                    // keep only its key length -- a staccato piano -- so the two
+                    // paths played the same file differently.
+                    //
+                    // The down is taken *after* this tick's note-offs, the up
+                    // before them, and that asymmetry is the converter's own
+                    // ordering (it sorts the file by raw tick, so a key that
+                    // comes up a tenth of a millisecond before the pedal goes
+                    // down is still a damped note). A song's ticks are rounded
+                    // to 1/16 beat here, so the two events land in the same one
+                    // and only the direction can say which came first.
+                    if (Player.EvA.get(_j) + 0 >= 64) {
+                        Load.susNext.set(Player.EvChan.get(_j) + 1, 1);
+                        _ped = 1;
+                    } else {
+                        Load.sus.set(Player.EvChan.get(_j) + 1, 0);
+                        pedalUp(Player.EvChan.get(_j) + 0, _tick);
+                    }
+                }
+                _j += 1;
+            }
+            // Note-offs that can be matched now: this hands a voice back before
+            // the tick's new notes ask for one.
+            _j = _i;
+            while (_j <= _n && Player.EvTick.get(_j) + 0 == _tick) {
+                if (Player.EvKind.get(_j) + 0 == 1) {
+                    _at = Player.EvChan.get(_j) * 128 + Player.EvA.get(_j) + 1;
+                    _head = 0;
+                    _pn = Load.pendN.get(_at) + 0;
+                    if (_pn > 0) {
+                        _pos = (_at - 1) * Load.pendK + (Load.pendH.get(_at) - 1) + 1;
+                        _head = Load.pendQ.get(_pos) + 0;
+                    }
+                    // The key came up under the pedal: the sound does not, so
+                    // the row is remembered and gets its length at the pedal-up.
+                    // The voice is left alone -- `core.jsw` absorbs the same
+                    // pedal state at play time and keeps the sound alive.
+                    if (_head > 0 && Load.sus.get(Player.EvChan.get(_j) + 1) == 1) {
+                        // The off row names the voice it releases: the player
+                        // dispatches it at this tick and, seeing the pedal down
+                        // (`Mix.pedal`), parks the voice to end at the pedal-up
+                        // instead of cutting it.
+                        //
+                        // A visual-only note has no id, and -1 would read as
+                        // "unmatched" to the second off pass below -- which would
+                        // then match this off to the *next* pending note of the
+                        // key and hand its voice away, cutting a note that has not
+                        // finished. -2 is that pass's "already matched" marker.
+                        _vid = Player.EvVoice.get(_head) + 0;
+                        if (_vid < 0) {
+                            Player.EvVoice.set(_j, -2);
+                        } else {
+                            Player.EvVoice.set(_j, _vid);
+                        }
+                        Load.holdRow.add(_head);
+                        Load.holdCh.add(Player.EvChan.get(_j) + 0);
+                        _due = (Player.EvTick.get(_head) + 0) + Load.holdTicks;
+                        if (Load.holdMin < 0 || _due < Load.holdMin) {
+                            Load.holdMin = _due;
+                        }
+                        Load.pendH.set(_at, Load.pendH.get(_at) % Load.pendK + 1);
+                        Load.pendN.set(_at, _pn - 1);
+                        _head = 0;
+                    }
+                    // Only an earlier tick's note-on has its voice already.
+                    // One that starts at this tick is matched after the
+                    // note-ons below, in the second off pass.
+                    if (_head > 0 && Player.EvTick.get(_head) + 0 < _tick) {
+                        _vid = Player.EvVoice.get(_head) + 0;
+                        // -2 marks an off that *did* match a visual-only note:
+                        // the second off pass must not match it again.
+                        if (_vid < 0) {
+                            Player.EvVoice.set(_j, -2);
+                        } else {
+                            Player.EvVoice.set(_j, _vid);
+                            Load.free.add(_vid);
+                        }
+                        Load.pendH.set(_at, Load.pendH.get(_at) % Load.pendK + 1);
+                        Load.pendN.set(_at, _pn - 1);
+                    }
+                }
+                _j += 1;
+            }
+            // Note-ons: the program decides the bank entry, the allocator
+            // decides the slot, and only a note with both a sample and a free
+            // voice id gets one. A row with voice -1 is visual only: it stays
+            // in the note table and lights the keyboard, but it has no clone.
+            //
+            // `EvFilt` says *why* a row has no voice, and is the switch
+            // `Player.filter` reads:
+            //   1  a repeated placement -- the same key already started at this
+            //      tick. The same pixels and the same sound, so it is never
+            //      drawn twice and never sounded twice.
+            //   2  past `tickVoices` for this tick. Drawn in AUDIO mode,
+            //      dropped from the picture in FULL.
+            _vt = 0;
+            _j = _i;
+            while (_j <= _n && Player.EvTick.get(_j) + 0 == _tick) {
+                if (Player.EvKind.get(_j) + 0 == 0) {
+                    _ch = Player.EvChan.get(_j) + 0;
+                    _bank = Load.page.get(_ch + 1) + 0;
+                    _perc = Load.perc.get(_ch + 1) + 0;
+                    _prog = Load.prog.get(_ch + 1) + 0;
+                    // A kit is picked two ways: GS and XG send a program
+                    // change on the drum channel, GM2 puts the kit number in
+                    // CC32 and leaves the program at 0. So a program that is
+                    // not 0 is the newer statement and wins, and only then is
+                    // the kit number -- resolved to a program when the bank was
+                    // built (`Bank.kitMap`: GM2 numbers its kits 0, 1, 3, 8
+                    // while the font keeps them 8 or 16 apart) -- what plays.
+                    if (_perc == 1 && _prog == 0 && Load.lsb.get(_ch + 1) + 0 > 0) {
+                        _prog = Bank.kitMap.get(_bank * 128 + (Load.lsb.get(_ch + 1) + 0) + 1) + 0;
+                    }
+                    _note = Player.EvA.get(_j) + 0;
+                    _pb = _bank * 128 + _prog + 1;
+                    // Two keys, and they are not the same key: `_at` indexes the
+                    // bank's note table (page, program, note) while `_ring`
+                    // indexes the pending-note FIFO, which belongs to the
+                    // *channel* and the note (a note-off only says channel and
+                    // note, so nothing else could be its key).
+                    _at = (_pb - 1) * 128 + _note + 1;
+                    _ring = _ch * 128 + _note + 1;
+                    bankRunAt(_at, 0);
+                    _packed = _packed + 0;
+                    _vid = -1;
+                    _sprite = 0;
+                    _ideal = 0;
+                    _semis = 0;
+                    _bestSlot = 0;
+                    // A repeat of a placement already started at this tick, *on
+                    // this channel*. Read from `_at` -- the bank's index -- it
+                    // was another channel's FIFO: two parts of a piano piece that
+                    // strike the same key at the same tick (very common in a
+                    // two-hand transcription) made the second channel's note look
+                    // like a duplicate of the first and dropped it, so that hand
+                    // was silent for the length of that key's overlap.
+                    _dup = 0;
+                    _pn = Load.pendN.get(_ring) + 0;
+                    if (_pn > 0) {
+                        _pos = (_ring - 1) * Load.pendK + ((Load.pendH.get(_ring) - 1 + _pn - 1) % Load.pendK) + 1;
+                        _tail = Load.pendQ.get(_pos) + 0;
+                        if (Player.EvTick.get(_tail) + 0 == _tick) {
+                            _dup = 1;
+                        }
+                    }
+                    // A *line* is exempt from the tick's audio cap: the cap is
+                    // there to stop a texture from eating the machine, and a
+                    // melody that arrives after thirty tracks of accompaniment
+                    // is the one note that must not be dropped. It still counts
+                    // against `_vt`, so the texture below it is thinned exactly
+                    // as before.
+                    _k = Player.EvTrk.get(_j) + 0;
+                    if (_k < 1) {
+                        _k = 1;
+                    }
+                    if (_k > 128) {
+                        _k = 128;
+                    }
+                    _pri = Load.trackPri.get(_k) + 0;
+                    _cap = 0;
+                    if (Player.filter != 0 && _pri == 0 && _vt >= Player.tickVoices) {
+                        _cap = 1;
+                    }
+                    if (_packed >= 0 && Load.free.length() > 0 && _dup == 0 && _cap == 0) {
+                        _vt += 1;
+                        // Taken from the tail, not the head: `delete 1` shifts
+                        // every other id down, which on a pool of thousands is
+                        // O(n) per note and made a fifteen-thousand-note-a-second
+                        // file quadratic to load. The tail is O(1).
+                        _fre = Load.free.length();
+                        _vid = Load.free.get(_fre) + 0;
+                        Load.free.delete(_fre);
+                        _sprite = Operators.math("floor", _packed / 100000);
+                        _ideal = _packed % 100000;
+                        bankRunAt(_at, 1);
+                        _semis = _packed + 0;
+                        _bestSlot = _ideal;
+                        _end = _tick + Player.EvLen.get(_j) + 0;
+                        if (_end < _tick + 1) {
+                            _end = _tick + 1;
+                        }
+                        // A line plays its own sample even when that means
+                        // cutting a texture note out of the way; only a texture
+                        // may be moved to another slot, and only a texture is
+                        // ever transposed to reach one. A melody shifted eleven
+                        // semitones to fit is a wrong note, not a quieter one.
+                        // A drum kit is never moved either: its slots *are* the
+                        // instruments, so a free slot is a different drum.
+                        if (_perc == 0 && _pri == 0) {
+                            _base = Bank.progStart.get(_pb) + 0;
+                            _cnt = Bank.progCount.get(_pb) + 0;
+                            if (_cnt > 0) {
+                                _occ = _sprite * 128 + _ideal + 1;
+                                _busy = 0;
+                                if (Load.slotEnd.get(_occ) + 0 > _tick) {
+                                    _busy = 1;
+                                }
+                                _same = 0;
+                                if (_busy == 1 && Load.slotNote.get(_occ) + 0 == _note) {
+                                    _same = 1;
+                                }
+                                // The bank's own slot is right whenever it is
+                                // free, and a restrike is allowed to reuse it:
+                                // the second strike is meant to stop the first.
+                                if (_busy == 1 && _same == 0) {
+                                    _bestSlot = -1;
+                                    _bestKey = 0;
+                                    _bestRoot = 0;
+                                    _k = 0;
+                                    while (_k < _cnt) {
+                                        _slot = Bank.slots.get(_base + _k) + 0;
+                                        _root = Bank.slotRoots.get(_base + _k) + 0;
+                                        _occ = _sprite * 128 + _slot + 1;
+                                        _busy = 0;
+                                        if (Load.slotEnd.get(_occ) + 0 > _tick) {
+                                            _busy = 1;
+                                        }
+                                        _same = 0;
+                                        if (_busy == 1 && Load.slotNote.get(_occ) + 0 == _note) {
+                                            _same = 1;
+                                        }
+                                        _cut = 0;
+                                        if (_busy == 1 && _same == 0) {
+                                            _cut = 1;
+                                        }
+                                        _shift = Operators.math("abs", _root - _note);
+                                        // More than `maxMove` worse than the
+                                        // bank's own answer, and the slot is a
+                                        // wrong note rather than a substitute.
+                                        // The comparison is relative because a
+                                        // thinned bank already stretches: with
+                                        // four samples an instrument the ideal
+                                        // sits up to six semitones off, so an
+                                        // absolute limit would call every slot
+                                        // wrong and an absolute two semitones
+                                        // is not what "sounds the same" means.
+                                        // Getting this wrong moved notes up to
+                                        // seven octaves on a crowded file.
+                                        _far = 0;
+                                        if (_shift > Operators.math("abs", _semis) + Piano.maxMove) {
+                                            _far = 1;
+                                        }
+                                        _notIdeal = 1;
+                                        if (_slot == _ideal) {
+                                            _notIdeal = 0;
+                                        }
+                                        _freeIn = 0;
+                                        if (_busy == 1) {
+                                            _freeIn = Load.slotEnd.get(_occ) + 0 - _tick;
+                                            if (_freeIn > 99999) {
+                                                _freeIn = 99999;
+                                            }
+                                        }
+                                        // One number, compared in the order
+                                        // above: cutting another note is worst,
+                                        // then a pitch outside Scratch's range,
+                                        // then the shift, then moving off the
+                                        // ideal slot, then how soon it frees.
+                                        // `_far` outweighs `_cut`: cutting a
+                                        // note is bad, playing the wrong note
+                                        // is worse.
+                                        _key = _far * 1000000000000 + _cut * 100000000000 + Operators.round(_shift * 100) * 1000000 + _notIdeal * 100000 + _freeIn;
+                                        if (_bestSlot < 0 || _key < _bestKey) {
+                                            _bestKey = _key;
+                                            _bestSlot = _slot;
+                                            _bestRoot = _root;
+                                        }
+                                        _k += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if (_bestSlot >= 0) {
+                            Player.EvSprite.set(_j, _sprite);
+                            Player.EvSlot.set(_j, _bestSlot);
+                            if (_bestSlot != _ideal) {
+                                _semis = Operators.round((_note - _bestRoot) * 100) / 100;
+                            }
+                            Player.EvSemis.set(_j, _semis);
+                            _occ = _sprite * 128 + _bestSlot + 1;
+                            Load.slotEnd.set(_occ, _end);
+                            Load.slotNote.set(_occ, _note);
+                        }
+                    }
+                    Player.EvVoice.set(_j, _vid);
+                    if (_dup == 1) {
+                        Player.EvFilt.set(_j, 1);
+                    }
+                    if (_cap == 1) {
+                        Player.EvFilt.set(_j, 2);
+                    }
+                    _at = _ch * 128 + _note + 1;
+                    _pn = Load.pendN.get(_at) + 0;
+                    if (_pn >= Load.pendK) {
+                        // Same last resort as the parser's: the row pushed out
+                        // keeps the id it was given, and no note-off will ever
+                        // come back for it -- a voice leaked for every overflow.
+                        // On Pi.mid that was a hundred and fifty thousand ids
+                        // against a pool of a few hundred, so everything after
+                        // the first minute came out silent.
+                        _pos = (_at - 1) * Load.pendK + (Load.pendH.get(_at) - 1) + 1;
+                        _old = Load.pendQ.get(_pos) + 0;
+                        if (_old > 0) {
+                            _ovid = Player.EvVoice.get(_old) + 0;
+                            if (_ovid >= 0) {
+                                Load.free.add(_ovid);
+                            }
+                        }
+                        Load.pendQ.set(_pos, _j);
+                        Load.pendH.set(_at, Load.pendH.get(_at) % Load.pendK + 1);
+                    } else {
+                        _pos = (_at - 1) * Load.pendK + ((Load.pendH.get(_at) - 1 + _pn) % Load.pendK) + 1;
+                        Load.pendQ.set(_pos, _j);
+                        Load.pendN.set(_at, _pn + 1);
+                    }
+                }
+                _j += 1;
+            }
+            // The remaining note-offs: a note that starts and ends in the same
+            // tick, whose note-off was ahead of its note-on in the first pass.
+            _j = _i;
+            while (_j <= _n && Player.EvTick.get(_j) + 0 == _tick) {
+                if (Player.EvKind.get(_j) + 0 == 1 && Player.EvVoice.get(_j) == -1) {
+                    _at = Player.EvChan.get(_j) * 128 + Player.EvA.get(_j) + 1;
+                    _head = 0;
+                    _pn = Load.pendN.get(_at) + 0;
+                    if (_pn > 0) {
+                        _pos = (_at - 1) * Load.pendK + (Load.pendH.get(_at) - 1) + 1;
+                        _head = Load.pendQ.get(_pos) + 0;
+                    }
+                    if (_head > 0) {
+                        _vid = Player.EvVoice.get(_head) + 0;
+                        // A note that starts and ends in one tick can be a
+                        // visual-only one; -2 keeps it from being matched twice.
+                        if (_vid < 0) {
+                            Player.EvVoice.set(_j, -2);
+                        } else {
+                            Player.EvVoice.set(_j, _vid);
+                            Load.free.add(_vid);
+                        }
+                        Load.pendH.set(_at, Load.pendH.get(_at) % Load.pendK + 1);
+                        Load.pendN.set(_at, _pn - 1);
+                    }
+                }
+                _j += 1;
+            }
+            if (_ped == 1) {
+                _ch = 0;
+                while (_ch < 16) {
+                    if (Load.susNext.get(_ch + 1) == 1) {
+                        Load.sus.set(_ch + 1, 1);
+                        Load.susNext.set(_ch + 1, 0);
+                    }
+                    _ch += 1;
+                }
+                _ped = 0;
+            }
+            _i = _j;
+        }
+        // A file that ends with the pedal down leaves its last chord pedalled;
+        // those notes end with the song, which is where the converter puts them.
+        _ch = 0;
+        while (_ch < 16) {
+            if (Load.sus.get(_ch + 1) == 1) {
+                pedalUp(_ch, _tick);
+                Load.sus.set(_ch + 1, 0);
+            }
+            _ch += 1;
+        }
+        // And a note whose note-off never arrives -- a truncated export, or a
+        // file that simply stops with keys held -- holds until the song ends.
+        // Paired by nothing, its length stayed 0, which is one tick: the note was
+        // a click instead of a note, and on the keyboard it lit and died. The
+        // converter closes such a note at the last event of the file; this is the
+        // same rule, so a paste and a bake of one file agree.
+        _i = 1;
+        while (_i <= 2048) {
+            _pn = Load.pendN.get(_i) + 0;
+            while (_pn > 0) {
+                _pos = (_i - 1) * Load.pendK + (Load.pendH.get(_i) - 1) + 1;
+                _row = Load.pendQ.get(_pos) + 0;
+                Load.pendH.set(_i, Load.pendH.get(_i) % Load.pendK + 1);
+                _pn -= 1;
+                if (_row > 0) {
+                    // A note-on with no note-off at all. Held to the end of the
+                    // song it is a bar from its own tick to the last bar of the
+                    // piece, and a key lit for the rest of it -- which is the
+                    // "shadow" a black MIDI is full of, because a generator that
+                    // writes a quarter of a million note-ons does not always
+                    // write the offs. Bounded the way a pedal hold is
+                    // (`Load.holdTicks`, four beats): no wave in the bank is
+                    // longer than two seconds, so everything past that is a bar
+                    // drawn over silence.
+                    _len2 = Song.ticks - (Player.EvTick.get(_row) + 0);
+                    if (_len2 > Load.holdTicks) {
+                        _len2 = Load.holdTicks;
+                    }
+                    if (_len2 < 1) {
+                        _len2 = 1;
+                    }
+                    Player.EvLen.set(_row, _len2);
+                    Load.openNotes += 1;
+                }
+            }
+            Load.pendN.set(_i, 0);
             _i += 1;
         }
     }
 
+    // A pending-note FIFO for every (channel, note). `parse` and `arrange`
+    // run one after the other and both need one, so the reset is shared.
+    private void qReset() { // warp
+        // A bounded ring per key, flattened into one list. A nested list per
+        // key is the obvious shape, but the language cannot make 2048 of them
+        // -- a list literal cannot be added to a list -- and an event-sized
+        // link list is what a 15-million-note file cannot afford. How many
+        // slots a key gets is `Load.pendK`'s own declaration -- it was set here
+        // to 8 as well, which quietly undid the widening.
+        Load.sus = [];
+        Load.susNext = [];
+        Load.holdRow = [];
+        Load.holdCh = [];
+        Load.holdMin = -1;
+        _i = 0;
+        while (_i < 16) {
+            Load.sus.add(0);
+            Load.susNext.add(0);
+            _i += 1;
+        }
+        Load.pendQ = [];
+        Load.pendH = [];
+        Load.pendN = [];
+        _i = 0;
+        while (_i < 2048 * Load.pendK) {
+            Load.pendQ.add(0);
+            _i += 1;
+        }
+        _i = 0;
+        while (_i < 2048) {
+            Load.pendH.add(1);
+            Load.pendN.add(0);
+            _i += 1;
+        }
+    }
+
+    // Re-decide what the current song sounds and shows, without reloading it.
+    //
+    // Both tables come from the event stream that is already in memory, so this
+    // is `arrange` + `notes` and nothing else: the parse is not repeated and
+    // the bytes are not asked for again. It is what the FILTER setting calls
+    // when the mode changes, and it is why the mode can be switched while a
+    // song plays -- the falling notes are rebuilt, and the next load voices the
+    // song the new way.
+    metadata refilter pos 0,0;
+    // The settings page is a body include of the piano sprite, and Scratch can
+    // only call a block on the sprite that is running, so the piano reaches
+    // this one the way every cross-sprite call is made here: a broadcast. It is
+    // fire-and-forget, which is what a knob wants -- the next frame is rebuilt
+    // from the table this pass rewrites.
+    //
+    // The body is a block of its own and the hat is one line that calls it: a
+    // hat body is never warp -- only a custom block's is -- and the walk below
+    // is one iteration per frame without it. (The `; warp` this used to carry
+    // did nothing of the sort: the hook marker keeps everything after
+    // "broadcast" as the message, so the hat was named "Music.refilter; warp"
+    // and the sender's `Music.refilter` never reached it at all.)
+    public void refilter() { // hook: broadcast Music.refilter
+        refilterNow();
+    }
+
+    private void refilterNow() { // warp
+        arrange();
+        notes();
+        // The renderer walks `Note.*` from its cursor and stops at the first
+        // row past the horizon, so a rebuilt table needs a cursor that still
+        // means what it said. Anything that has already finished is behind the
+        // playhead and cannot come back; the first row that can still be seen
+        // is where the walk restarts.
+        Note.cursor = 1;
+        while (Note.cursor <= Song.notes && (Note.tick.get(Note.cursor) + Note.len.get(Note.cursor)) < Tick.tick) {
+            Note.cursor += 1;
+        }
+        // Keys lit by the old plan are dark until the new one lights them: a
+        // note that the filter just removed has no note-off left to fade it.
+        _i = 1;
+        while (_i <= 128) {
+            Piano.end.set(_i, 0);
+            _i += 1;
+        }
+    }
+
+    // -- the green-flag entry ----------------------------------------------
+
+    metadata onLoad pos 0,0;
     public void onLoad() { // hook: broadcast Music.load
         Load.mode = 0;
         Load.error = 0;
         Load.text = "";
+        // `Load.busy` is the load screen's clock: it is up while this runs, so
+        // the screen spins until it goes down and then reads `Load.error`. It is
+        // set by the caller as well, because the broadcast is queued and the
+        // screen would otherwise see a finished load before the loader started.
+        Load.busy = 1;
+        Load.none = 0;
+        Load.stage = 0;
+        Load.ms = 0;
+        // The load screen reports what *this* file lost. A reader who says no
+        // to pre-calculate, or loads a song small enough that it is never asked,
+        // must not be told about the decoration the previous one had.
+        Load.dropped = 0;
         // The settings page polls the keyboard as well, so it has to keep its
         // hands off while the input box is up -- a hex paste contains no `s`
         // or `q`, but a typo does, and `q` stops the project.
         Load.ask = 1;
-        Sensing.ask("Song: paste a MIDI file as hex, or press Enter for the built-in one");
+        Sensing.ask("Song: paste a MIDI file in hex, or leave it empty to keep the loaded song");
         Load.text = Sensing.answer;
         Load.ask = 0;
+        // The clock starts here, not when the button was pressed: how long a
+        // reader spent pasting is not how long the file took to load. The load
+        // screen paces itself at a quarter of a second a step, and that waiting
+        // is the screen's own -- this number is the work alone.
+        //
+        // `daysSince2000`, not `timer`: the project timer reads
+        // `runtime.currentMSecs`, which the sequencer sets once per step, so it
+        // does not move at all inside a warp block -- and this whole parse is one
+        // warp block. `daysSince2000` is a live `new Date()`, and a day is
+        // 86,400,000 milliseconds, which is what turns it back into one.
+        Load.t0 = Sensing.daysSince2000();
+        if (Operators.length(Load.text) == 0) {
+            // An empty box is a cancel, not a failure: the song that is loaded
+            // stays loaded and the load screen says nothing about it.
+            Load.none = 1;
+        }
         _want = 2;
         if (Operators.length(Load.text) == 0) {
-            // Enter. The lists still hold the built-in unless a paste replaced
-            // them, and `Load.src` is what remembers which -- so the usual case
-            // costs nothing and the "put it back" case re-parses the built-in.
+            // Enter with nothing pasted. That used to mean "put the built-in
+            // back", and it re-parsed the built-in from 255 KB of hex kept for
+            // the purpose; the hex is gone (the Chinese face needed the room, see
+            // `main.jsw`), so what the lists hold is what stays loaded -- and that
+            // is exactly the built-in until a paste has replaced it.
             _want = 1;
-            if (Load.src != 1) {
-                builtinText();
-            }
         }
         if (Operators.length(Load.text) > 0) {
+            Load.stage = 1;                      // reading the hex
             decode();
             if (Load.error == 0) {
+                Load.stage = 2;                  // the bytes, event by event
                 parse();
                 Load.errAt = Load.pos;
             }
             if (Load.error == 0) {
+                Load.stage = 3;                  // the tick order, and the voicing
                 byTick();
+                // `arrange` decides which tracks are lines and which are
+                // textures, and it does that in notes a second -- so the song's
+                // own length (`byTick` just measured it) and tempo have to be
+                // readable *before* the voicing pass, not after it. `songMeta`
+                // writes them again, to the same values, for everything later.
+                Song.ticks = Load.ticks;
+                Song.tempo = Load.tempo;
+                arrange();
                 notes();
+                songMeta();
                 if (Note.tick.length() == 0) {
                     Load.error = 6;
+                } elif (Player.black == 1) {
+                    // A black MIDI is the one file worth asking about: the
+                    // filter is a one-off pass over a hundred thousand rows and
+                    // it takes them out of the picture for good, so the player
+                    // decides -- on the screen, with the three answers written
+                    // out, rather than in an input box (`home.jsw`).
+                    filterWant();
                 }
             }
             if (Load.error == 0) {
+                Load.stage = 4;                  // the name, the size, the lyrics
                 // The lists are now this song's; a paste wins, a restored
                 // built-in is the built-in again.
                 Load.src = _want;
@@ -660,7 +1633,27 @@ class loader {
             // A failed paste leaves the lists alone -- nothing has been written
             // to them yet -- so whatever was playing still is.
         }
+        // Rounded to a millisecond, and never zero: a file small enough to parse
+        // inside the clock's own resolution did not take "no time", and "0 ms"
+        // on the screen reads as "it did nothing".
+        Load.ms = Operators.round((Sensing.daysSince2000() - Load.t0) * 86400000);
+        if (Load.ms < 1) {
+            Load.ms = 1;
+        }
+        Load.busy = 0;
     }
+
+    // What the load screen says about a code, indexed by the code itself. The
+    // numbers are the ones `Load.error` has always had: 2 and 3 are the decoder,
+    // 4 to 6 the parser (see `decode` and `parse`).
+    public Load.reason = [
+        "Nothing Was Pasted",
+        "The Hex Text Ends On Half A Byte",
+        "The File Ended In The Middle Of An Event",
+        "Not A ^MIDI File: The Header Is Not M^T~hd",
+        "The Header Has No Usable Resolution (^PPQ)",
+        "The File Carries No Notes"
+    ];
 
     // What the debug block shows about this file, once it is the one playing:
     // its name, its size and its lyrics. `Load.bytes` is the decoded length, so
@@ -701,6 +1694,7 @@ class loader {
         Note.len.clear();
         Note.key.clear();
         Note.trk.clear();
+        Note.chan.clear();
         Load.npos = [];
         _i = 0;
         while (_i < Player.maxVoices) {
@@ -710,20 +1704,66 @@ class loader {
         _i = 1;
         while (_i <= Player.EvKind.length()) {
             _v = Player.EvVoice.get(_i) + 0;
-            if (Player.EvKind.get(_i) + 0 == 0) {
+            // A row the filter removed from the picture: a repeated placement
+            // (always -- it is the same line again) or one past the tick's
+            // audio cap when the filter is FULL. Its events stay in the
+            // stream, so the keyboard still lights and the note is still
+            // counted; only the falling rectangle is gone.
+            _drop = 0;
+            if (Player.EvKind.get(_i) + 0 == 0 && Player.EvFilt.length() >= _i) {
+                _f = Player.EvFilt.get(_i) + 0;
+                if (_f == 1 || _f == 3) {
+                    _drop = 1;            // the same note again, or gone for good
+                }
+                // ... and a 4 is *kept*: the aggressive pass silenced it but did
+                // not delete it, because the picture is the piece (see `dryRow`).
+                if (_f == 2 && Player.filter == 2) {
+                    _drop = 1;
+                }
+            }
+            if (Player.EvKind.get(_i) + 0 == 0 && _drop == 0) {
+                // Never a zero-length row, whatever the stream says. The
+                // renderer's glow is `left / Note.len`, so a zero is a divide by
+                // zero -- Infinity as a pen transparency, which is a bar that
+                // stays on the canvas -- and a row of no length is a note that
+                // is lit and invisible. A note is at least one tick long.
+                //
+                // The length is `EvLen`, which is the note *as it sounds* -- the
+                // pedal already in it -- and not the distance to its note-off.
+                // Those two are different the moment a pedal is down: the off row
+                // is where the *key* came up, the sound goes on to the pedal-up,
+                // and measuring to the off drew a staccato bar under a key that
+                // stayed lit for the rest of the pedal. That was AIR's keyboard,
+                // holding its colour after every note had visibly ended.
+                _len = Player.EvLen.get(_i) + 0;
+                if (_len < 1) {
+                    _len = 1;
+                }
                 Note.tick.add(Player.EvTick.get(_i));
-                Note.len.add(Player.EvLen.get(_i));
+                Note.len.add(_len);
                 Note.key.add(Player.EvA.get(_i));
-                Note.trk.add(Player.EvChan.get(_i));
+                // The hue its *key* is lit with, so a bar and the light under it
+                // are the same colour. They were two different numbers -- the
+                // channel here, the track there -- and on a file that numbers its
+                // tracks and channels differently (AIR: every note on channel 1,
+                // the hands on tracks 3 and 4) every bar was red and every key
+                // lit orange.
+                _hue = Player.EvTrk.get(_i) + 0;
+                if (Load.hueChan == 1) {
+                    _hue = Player.EvChan.get(_i) + 0;
+                }
+                Note.trk.add(_hue);
+                Note.chan.add(Player.EvChan.get(_i) + 0);
+                Note.vel.add(Player.EvB.get(_i) + 0);
                 if (_v >= 0 && _v < Player.maxVoices) {
                     Load.npos.set(_v + 1, Note.len.length());
                 }
             } elif (Player.EvKind.get(_i) + 0 == 1 && _v >= 0 && _v < Player.maxVoices) {
-                _at = Load.npos.get(_v + 1) + 0;
-                if (_at > 0) {
-                    Note.len.set(_at, Player.EvTick.get(_i) - Note.tick.get(_at));
-                    Load.npos.set(_v + 1, 0);
-                }
+                // The pair is done, so the slot is free for the next note that
+                // takes this voice id. Nothing is written to the row: its length
+                // came from `EvLen` when it was added, and that is already the
+                // length it sounds for.
+                Load.npos.set(_v + 1, 0);
             }
             _i += 1;
         }
@@ -731,11 +1771,405 @@ class loader {
             Load.tempo = 120;                    // a file with no tempo is 120
         }
         Song.notes = Note.tick.length();
+    }
+
+    // A black MIDI has to be filtered by somebody, and how much is a taste: the
+    // pass takes rows out of the picture for good, and there is no undo. It used
+    // to be a `Sensing.ask` box that answered `y` when it was handed anything
+    // but "n" -- including the paste itself, which is what the harness kept
+    // typing into it. It is a page now (`home.jsw`), and this only says the
+    // question is open: the answer arrives as `Music.filter` with
+    // `Player.filterMode` set.
+    private void filterWant() {
+        Load.needChoice = 1;
+        Load.pruneStage = 0;
+        Load.dropped = 0;
+        Load.pruned = 0;
+        Load.precalc = 0;
+    }
+
+    // The filter, as the reader asked for it: "normal" drops the rows a black
+    // MIDI is padded with, "aggressive" also drops the rows it will never sound.
+    //
+    // Both verdicts are written to `Player.EvFilt`, not to the note table, and
+    // that is the whole point: `notes` rebuilds the table from the event stream
+    // every time FILTER changes, so a drop recorded only in the table comes back
+    // the moment a reader touches the setting. `EvFilt` 3 is "the filter removed
+    // this", and like 1 it is out of the picture in every mode and skipped whole
+    // by the performance.
+    //
+    // The work is done in `Load.pruneChunk`-row slices with the loader's own
+    // script driving them, not in one warp block, because the reader is watching:
+    // a million rows is a second of blocking that a percentage cannot be drawn
+    // inside. `Music.filter` starts it, `filterSlice` does the rows, and the page
+    // reads `Load.prunePct` / `Load.pruneEta` while it runs.
+    public void filterStart() { // hook: broadcast Music.filter
+        filterBegin();
+        while (Load.pruneStage == 1 || Load.pruneStage == 2) {
+            filterSlice();
+            // A slice is a warp block, so a `wait` is what lets the frame -- and
+            // the page on it -- in between. Four milliseconds is a fifth of a
+            // frame: the pass finishes in well under a second for a small file
+            // and still shows a bar for a three-million-note one.
+            if (Load.pruneStage == 1 || Load.pruneStage == 2) {
+                Control.wait(0.004);
+            }
+        }
+        filterEnd();
+    }
+
+    private void filterBegin() { // warp
+        Load.busy = 1;
+        Load.dropped = 0;
+        Load.pruned = 0;
+        Load.pruneBase = 0;
+        Load.pruneI = 1;
+        Load.pruneDone = 0;
+        Load.prunePct = 0;
+        Load.pruneEta = -1;
+        Load.pruneSec = 0;
+        Load.pruneT0 = Sensing.daysSince2000();
+        Load.dryLive = 0;
+        Load.dryNow = -1;
+        Load.precalc = 1;
+        // 128 keys of "held to here" for the decoration pass.
+        Load.cover = [];
+        Load.ctrk = [];
+        _i = 0;
+        while (_i < 128) {
+            Load.cover.add(-1);
+            Load.ctrk.add(-1);
+            _i += 1;
+        }
+        // Two passes over the stream when the answer is aggressive, so the
+        // percentage is one number for the whole job rather than two bars.
+        // Nothing to do, and said so: a mode of 0 is the reader's "keep it all",
+        // which is a page and a result rather than a pass.
+        Load.pruneTotal = Player.EvKind.length();
+        if (Player.filterMode == 0) {
+            Load.pruneStage = 3;
+            return;
+        }
+        // A slice is sized so the whole job is about sixty of them: enough
+        // steps for the bar to move, few enough to finish in the time a reader
+        // will watch. It is sized by the *whole* job -- both passes -- so an
+        // aggressive answer is not twice as long as a normal one. Measured on
+        // Tetoris, 200,300 notes: 10 s at one slice per 240 rows of one pass,
+        // 0.4 s at sixty. The floor keeps a small file inside one slice.
+        _workN = Load.pruneTotal;
+        if (Player.filterMode == 2) {
+            Load.pruneTotal = Load.pruneTotal * 2;
+            _workN = _workN * 2;
+        }
+        Load.pruneChunk = Operators.math("ceiling", _workN / 60);
+        if (Load.pruneChunk < 5000) {
+            Load.pruneChunk = 5000;
+        }
+        if (Player.filterMode == 2) {
+            // The dry run's own books: how many voices are sounding at a tick is
+            // a bucket per tick, filled when a note starts and emptied when the
+            // walk reaches it. A tick is far coarser than a row, so this is a few
+            // thousand items, not a few million.
+            Load.dryEnd = [];
+            _i = 0;
+            while (_i <= Song.ticks + 2) {
+                Load.dryEnd.add(0);
+                _i += 1;
+            }
+        }
+        Load.pruneStage = 1;
+    }
+
+    // One slice of whichever pass is running, and the percentage it leaves
+    // behind. `Load.pruneI` is the only state the passes share, so a slice can
+    // stop anywhere -- between two rows of one tick, which a second pass would
+    // have had to re-derive.
+    private void filterSlice() { // warp
+        _n = Load.pruneI + Load.pruneChunk - 1;
+        if (_n > Player.EvKind.length()) {
+            _n = Player.EvKind.length();
+        }
+        _i = Load.pruneI;
+        while (_i <= _n) {
+            if (Player.EvKind.get(_i) + 0 == 0) {
+                if (Load.pruneStage == 1) {
+                    decoRow(_i);
+                } else {
+                    dryRow(_i);
+                }
+            }
+            _i += 1;
+        }
+        Load.pruneI = _i;
+        Load.pruneDone = Load.pruneBase + (_i - 1);
+        Load.pruneSec = (Sensing.daysSince2000() - Load.pruneT0) * 86400;
+        Load.prunePct = 100;
+        if (Load.pruneTotal > 0) {
+            Load.prunePct = Operators.math("floor", 100 * Load.pruneDone / Load.pruneTotal);
+        }
+        Load.pruneEta = -1;
+        if (Load.pruneDone > 0 && Load.pruneTotal > Load.pruneDone) {
+            Load.pruneEta = Operators.round(
+                Load.pruneSec * (Load.pruneTotal - Load.pruneDone) / Load.pruneDone * 10) / 10;
+        }
+        if (_i > Player.EvKind.length()) {
+            if (Load.pruneStage == 1 && Player.filterMode == 2) {
+                Load.pruneBase = Player.EvKind.length();
+                Load.pruneI = 1;
+                Load.pruneStage = 2;
+                Load.dryLive = 0;
+                Load.dryNow = -1;
+            } else {
+                Load.pruneStage = 3;
+            }
+        }
+    }
+
+    // The decoration verdict for one row: a note on a key that a note of the
+    // *same colour* already holds, started no later, to the same tick or past
+    // its own end. A generator that writes a quarter of a million notes writes
+    // them over each other: a key struck at tick 400 and again at 402 while the
+    // first is still down is one sound and one line. Not a short note, which is
+    // the grain of the piece and must stay, but a row nobody can see or hear.
+    //
+    // The colour is the channel (`Note.trk` is what the pen's hue is made from),
+    // and it has to match: the same key held by another channel is a different
+    // rectangle in a different colour. The stream is in start order, so `cover`
+    // keeps the farthest end each key is held to and `ctrk` the channel holding
+    // it, and a row that ends at or before that end, on that channel, is gone.
+    private void decoRow(i) { // warp
+        _k = Player.EvA.get(i) + 0;
+        _trk = Player.EvChan.get(i) + 0;
+        _end = (Player.EvTick.get(i) + 0) + (Player.EvLen.get(i) + 0);
+        if (_k >= 0 && _k <= 127) {
+            if ((Load.cover.get(_k + 1) + 0) >= _end && (Load.ctrk.get(_k + 1) + 0) == _trk) {
+                // A row the FILTER already has an answer for keeps it: marking it
+                // 3 would take a note out of the picture in AUDIO mode too, which
+                // is the mode that draws the notes it cannot sound. Only a row
+                // that would otherwise be drawn is a row this pass removed.
+                if ((Player.EvFilt.get(i) + 0) == 0) {
+                    Player.EvFilt.set(i, 3);
+                    Load.dropped += 1;
+                }
+            } else {
+                Load.cover.set(_k + 1, _end);
+                Load.ctrk.set(_k + 1, _trk);
+            }
+        }
+    }
+
+    // The aggressive verdict: the row this player would not *sound*.
+    //
+    // There is no second player to ask, so the pass is the performance: it walks
+    // the stream in tick order holding `Load.dryLive` voices, and a note starts
+    // one when the budget has room and is silenced when it does not. That is the
+    // same arithmetic `playRow` and `dispatch` do at play time -- the black-mode
+    // budget, a texture's reserve, a row the loader could not voice, a pitch the
+    // bank cannot reach -- done once, here, so the answer can be written down
+    // instead of rediscovered every tick of the song.
+    //
+    // The verdict is `EvFilt` 4, not 3, and the difference is the whole point of
+    // having a third answer: **4 is still drawn**. Deleting these rows from the
+    // picture instead (which is what the first version did) empties it -- on
+    // Pi.mid the player can sound 2% of the file, so "remove what it cannot
+    // sound" removed 97.6% of the drawing too, and a song that used to be a wall
+    // of notes came back as a handful of bars. A black MIDI's picture is the
+    // piece; what this pass is allowed to take away is the *work*, not the art.
+    // So a 4 is drawn and counted, and `playRow` steps over it without asking
+    // the clone budget or spawning a voice -- the same answer the performance
+    // would reach, reached earlier and for free.
+    private void dryRow(i) { // warp
+        _tick = Player.EvTick.get(i) + 0;
+        // Voices that end at or before this row's tick are free again. The stream
+        // is in tick order, so this catches up once per tick, never per row.
+        while (Load.dryNow < _tick) {
+            Load.dryNow += 1;
+            if (Load.dryNow >= 0 && Load.dryNow <= Song.ticks + 2) {
+                Load.dryLive -= (Load.dryEnd.get(Load.dryNow + 1) + 0);
+            }
+        }
+        _f = 0;
+        if (Player.EvFilt.length() >= i) {
+            _f = Player.EvFilt.get(i) + 0;
+        }
+        // 1 and 3 are already out of the picture and out of the performance, so
+        // there is nothing to decide. 2 is a row the FILTER refuses to *sound*
+        // -- past the tick's audio cap -- which AUDIO mode still draws: the
+        // aggressive answer drops it from the picture too, because a rectangle
+        // this pass exists to make cheaper is exactly what it is.
+        _skip = 2;
+        if (_f == 2) {
+            _skip = 1;
+        } elif (_f == 0) {
+            _skip = 0;
+            _k = Player.EvA.get(i) + 0;
+            if (_k < Player.blackLo || _k > Player.blackHi) {
+                _skip = 1;
+            } elif ((Player.EvVoice.get(i) + 0) < 0) {
+                _skip = 1;
+            } else {
+                _cap = Player.maxVoices;
+                if (Player.blackVoices < _cap) {
+                    _cap = Player.blackVoices;
+                }
+                _pri = 1;
+                if (Load.trackPri.length() > 0) {
+                    _dtk = Player.EvTrk.get(i) + 0;
+                    if (_dtk < 1) {
+                        _dtk = 1;
+                    }
+                    if (_dtk > Load.trackPri.length()) {
+                        _dtk = Load.trackPri.length();
+                    }
+                    _pri = Load.trackPri.get(_dtk) + 0;
+                }
+                if (_pri == 0) {
+                    _cap = _cap - Player.blackReserve;
+                }
+                if (Load.dryLive >= _cap) {
+                    _skip = 1;
+                }
+            }
+        }
+        if (_skip == 1) {
+            // 4: drawn, never sounded. A row that is already 2 becomes 4 as
+            // well -- it was a sound verdict, and now it is a known one.
+            Player.EvFilt.set(i, 4);
+            Load.pruned += 1;
+        } elif (_skip == 0) {
+            Load.dryLive += 1;
+            // A voice is not free the instant its note ends: the clone is
+            // released on a frame, and a drum outlives its note by its own
+            // decay. Two ticks is what the player's own frame costs it, and the
+            // rest is a tail the dry run cannot see. Measured on Tetoris: two
+            // ticks leaves a few hundred refusals in a minute of playing (a
+            // frame-timing residue), and fifteen -- a sixteenth of a beat --
+            // removes three quarters of the file instead: on a black MIDI the
+            // notes are one tick long, so a tail is a *multiplier*, not a nudge.
+            _end = _tick + (Player.EvLen.get(i) + 0) + 2;
+            if (_end > Song.ticks + 2) {
+                _end = Song.ticks + 2;
+            }
+            if (_end < 0) {
+                _end = 0;
+            }
+            Load.dryEnd.set(_end + 1, (Load.dryEnd.get(_end + 1) + 0) + 1);
+        }
+    }
+
+    private void filterEnd() { // warp
+        // The table is the event stream's shadow, so it is rebuilt rather than
+        // edited: one rule for what a row is, wherever it is read.
+        notes();
+        Note.cursor = 1;
+        Load.pruneStage = 0;
+        Load.prunePct = 100;
+        Load.pruneEta = 0;
+        Load.pruneSec = (Sensing.daysSince2000() - Load.pruneT0) * 86400;
+        Load.precalc = 1;
+        Load.busy = 0;
+        Piano.fullClear = 1;
+    }
+
+    // What a *parse* says about the song: its length, its tempo, the pool it
+    // was voiced against. Kept out of `notes()` because `refilter` rebuilds the
+    // note table of a song that was already loaded -- and a baked song has no
+    // `Load.ticks` or `Load.tempo` to hand back, so writing them there would
+    // reset the clock of a song that is half played.
+    private void songMeta() { // warp
         Song.ticks = Load.ticks;
+        // How far apart two hues are, from how many there are: the baked songs
+        // carry this number (`Song.hueStep` in `song/song.jsw`) and a paste used
+        // to keep whichever one the built-in had -- 6.25 for a sixteen-colour
+        // file, which on a three-part one put the colours four degrees apart and
+        // read as "all the same colour, but not quite". Counted here from the
+        // table, so the two paths finally agree.
+        Load.hues = [];
+        _i = 0;
+        while (_i < 128) {
+            Load.hues.add(0);
+            _i += 1;
+        }
+        _hi = 0;
+        _i = 1;
+        while (_i <= Song.notes) {
+            _hk = Note.trk.get(_i) + 0;
+            if (_hk < 0) {
+                _hk = 0;
+            }
+            if (_hk > 127) {
+                _hk = _hk % 128;
+            }
+            if (Load.hues.get(_hk + 1) + 0 == 0) {
+                Load.hues.set(_hk + 1, 1);
+                _hi += 1;
+            }
+            _i += 1;
+        }
+        if (_hi < 1) {
+            _hi = 1;
+        }
+        Song.hueStep = 100 / _hi;
         Song.pool = Player.maxVoices;
+        // A hundred thousand note-ons is past what one clone per note can
+        // perform: the clock starts stuttering long before the picture does.
+        // The mode is *switched on* here and never off -- a small file loaded
+        // afterwards keeps it, because a player who turned it on by hand does
+        // not want the next song to turn it off again.
+        if (Song.notes >= Player.blackNotes) {
+            Load.blackAuto = 1;
+            Player.black = 1;
+        }
         // A restored built-in was parsed, not baked, so this is where it says
         // how fast it goes -- `prepare` reads Song.tempo for any song that did
         // not come from a paste.
         Song.tempo = Load.tempo;
+    }
+
+    // The bank's note tables, run-length encoded -- `which` 0 is the sample slot
+    // (`Bank.voice`) and 1 the pitch correction (`Bank.semis`) -- into `_packed`.
+    //
+    // A binary search of the runs, because the table is 32,768 keys: it was a
+    // list of 32,768 numbers, 265 KB of a project that may not pass 5 MB, and it
+    // is four keys to a sample across a preset, so 3,600 runs say the same thing.
+    // This runs once per note of a *pasted* file; the baked song has its slots
+    // already resolved and never asks.
+    private void bankRunAt(at, which) { // warp
+        _rkLo = 1;
+        _rkHi = Bank.vAt.length();
+        if (which == 1) {
+            _rkHi = Bank.sAt.length();
+        }
+        _rk = 0;
+        while (_rkLo <= _rkHi) {
+            _rkMid = Operators.math("floor", (_rkLo + _rkHi) / 2);
+            if (which == 1) {
+                _rkLen = Bank.sAt.get(_rkMid) + 0;
+            } else {
+                _rkLen = Bank.vAt.get(_rkMid) + 0;
+            }
+            if (_rkLen <= at) {
+                _rk = _rkMid;
+                _rkLo = _rkMid + 1;
+            } else {
+                _rkHi = _rkMid - 1;
+            }
+        }
+        _packed = -1;
+        if (_rk > 0) {
+            if (which == 1) {
+                _packed = Bank.sVal.get(_rk) + 0;
+                _rkLen = Bank.sLen.get(_rk) + 0;
+                if (_rkLen > 0) {
+                    _packed = _packed + (at - Bank.sAt.get(_rk));
+                }
+            } else {
+                _packed = Bank.vVal.get(_rk) + 0;
+                _rkLen = Bank.vLen.get(_rk) + 0;
+                if (_rkLen > 0) {
+                    _packed = _packed + (at - Bank.vAt.get(_rk));
+                }
+            }
+        }
     }
 }

@@ -1048,6 +1048,14 @@ class Machine:
             addr = addr - 0xFFF0_0000 + 0xF0000
         if addr + size > self.ram_size:
             return                 # and a write to nothing goes nowhere
+        if 0xF0000 <= addr < 0x100000:
+            # the ROM is read only, exactly as the chipset's `wrb` has it: a
+            # write inside the last 64 KiB is dropped. It is not a detail -- a
+            # firmware that kept a variable there worked in this model, because
+            # the ROM is only bytes in a bytearray here, and failed in the
+            # browser, where `wrb` drops the store and int 19h's boot list read
+            # back empty. A read decides; a write follows.
+            return
         self.ram[addr:addr + size] = (value & MASK[size]).to_bytes(size, "little")
 
     # ---- registers ---------------------------------------------------

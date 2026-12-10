@@ -565,7 +565,8 @@ Known extensions: `JSON` (skyhigh173JSON), `Timer` (lmsTimers),
 `console` (sipcconsole), `Runtime` (runtimeoptions), `Util` (utilities),
 `Temp` (lmsTempVars2), `Comments` (lmscomments), `MoreEvents` (lmsMoreEvents),
 `WebSocket` (gsaWebsocket), `Pointerlock` (pointerlock), `gtm` (the Teachable
-Machine extension in `userspace/school/gtm.js`) and `keySim` (Key Simulation).
+Machine extension in `userspace/school/gtm.js`), `keySim` (Key Simulation) and
+`PenPlus` (Pen+, 86 blocks: triangles, shaders, render targets, cubemaps).
 
 The extension id (and its `extensionURLs` entry) is added to the project
 automatically the first time one of its blocks is emitted.
@@ -589,6 +590,38 @@ public void tick() {
     Looks.say(gtm.confidence("up"));   // no classify call needed
 }
 ```
+
+### `PenPlus` — triangles and shaders on the pen layer
+
+Pen+ draws through WebGL on the pen layer: a triangle with three colours, a
+triangle with a costume as its texture, a triangle through a GLSL shader, and
+off-screen *render targets* that can be used as textures afterwards. Every one
+of its 86 blocks is named, and `docs/PENPLUS.md` has the whole table with a
+worked example per family. The four rules behind the names:
+
+* a vertex is a comma — `tri` takes six numbers because the block takes six;
+* drawing is `dot` / `line` / `tri` / `tris` / `stamp*`; the state those draws
+  read is `triTint` / `triSet` / `squareSet`;
+* one family, one prefix — `uniform*`, `attribute*`, `image*`, `cubemap*`,
+  `target*`, `costume*`;
+* `Get` reads, and nothing else does.
+
+```jsw
+PenPlus.tri(0, 0, 100, 0, 50, 80);                       // six numbers, no points
+PenPlus.triTextured(0, 0, 100, 0, 50, 80, "grass");      // a costume as texture
+PenPlus.uniformVec3("uLight", "lit", 0.2, 0.4, 1);       // a shader uniform
+PenPlus.target("scene"); PenPlus.targetUse("scene");     // draw into a texture
+PenPlus.cull("ccw");                                     // a word for "1029"
+```
+
+The extension's dropdowns that store codepoints take words instead, and the
+decompiler writes the words back: `squareSet("rotation", 45)` is the block's
+`target = "2"`, `filter("linear")` is `"9729"`, `attribute("U value", "b", …)`
+is `"0"`. A literal that is not in the table passes through untouched, which is
+how a costume, a shader or a render target is named.
+
+Pen+ needs TurboWarp: `--target scratch` refuses a build that uses it
+(`E0091`), because Scratch cannot load an extension.
 
 ### `keySim` — pressing keys and clicking for the player
 
@@ -1035,8 +1068,14 @@ Two consequences:
 The same source always produces the same obscured names, so diffs and golden
 tests still work. `--enable doObfuscation` does the same from the command line.
 
-`hideObjectNames` is the old spelling of this switch: it is still accepted and
-reported as `I0002`, but `doObfuscation` is the name to write.
+`hideObjectNames` is **not** an older spelling of this switch. It renames the
+same objects -- variables, lists, custom block labels, broadcast names and
+sprites -- and stops there: no decoys, no string pools, no integer constants,
+no state machines, so the block set, the literals and the control flow come out
+exactly as they went in. It is the switch to use when the names are the only
+thing that has to go, or when a build has to stay block-for-block identical
+apart from them. Asking for both runs `doObfuscation` once, since it is a
+superset.
 
 ## VM protection (v1.1, `vmProtect`)
 

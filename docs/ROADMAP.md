@@ -73,6 +73,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo
 | 4.8 | Installable package | `pyproject.toml` | `pip install -e .` exposes the `jswc` command | ✅ |
 | 4.9 | Key arguments | `jswc/keycodes.py` | `Sensing.isKeyPressed(65)` / `(128)` resolve to VM key names; `W009` for keys the VM cannot report; names in completion | ✅ |
 | 4.10 | Canvas metadata as syntax | `jswc/parser.py`, `codegen.py`, `decompile.py` | `metadata <name> pos x,y;`, `metadata <mode> <name> at …;`, `metadata note …;`, `stage: …;` and `<sprite>: name="…", …;` replace the `// at`, `// monitor`, `// comment`, `// Sprite:` and `// Stage:` comments; the comments still parse | ✅ |
+| 4.11 | `project.json` minifier | `jswc/minify.py`, `jswc/cli.py` | `--minify` rewrites ids and drops default fields; `jswc decompile` of the minified project matches the original modulo temp names; the size gate reports both Scratch limits. `hideObjectNames` alone is the release build. See [`MINIFY.md`](./MINIFY.md) | ✅ |
 
 ## Phase 5 — Fidelity to the reference project
 
@@ -116,6 +117,7 @@ Legend: ✅ done · 🚧 in progress · ⬜ todo
 | 12.10 | Extension packs for 100 % of the reference | `jswc/extensions.py` + generated `extension_blocks.py` | **0 unsupported blocks** | ✅ |
 | 12.11 | Stage scripts (`event_whenstageclicked`) | `stage { }` block + hooks | stage scripts round-trip | ✅ |
 | 12.11a | Extension metadata extractor | `tools/extract_extension.py` | 132 blocks from 9 real extension sources | ✅ |
+| 12.11c | Pen+ (86 blocks) as `PenPlus.*` | `jswc/penplus_blocks.py`, [`PENPLUS.md`](./PENPLUS.md) | dropdown words compile to the extension's codepoints and back; `--target scratch` refuses it (`E0091`) | ✅ |
 | 12.11b | Inert workspace blocks preserved | `looseBlocks()` | loose chains keep their subtrees | ✅ |
 | 12.14 | `join(x, "")` printed as `x` | `decompile.py` | no `string()` noise | ✅ |
 | 12.15 | Redundant `Class.` prefixes dropped and restored | `ns=` + `namespacedNames` | `Graph.doGraph` ↔ `doGraph` | ✅ |
@@ -144,6 +146,7 @@ project loads in TurboWarp. See [`DECOMPILER.md`](./DECOMPILER.md).
 | # | Piece | Module | Acceptance | Status |
 | --- | --- | --- | --- | --- |
 | 14.1 | `#enable_feature<hideObjectNames>;` | `jswc/obfuscate.py` | every class / variable / list name becomes a deterministic random identifier (thread variables too), Stage names keep the `Ns.name` shape | ✅ |
+| 14.1k | `hideObjectNames` is the rename half | `codegen.py` | the switch renames and stops: `obfuscate_project(pool=None, junk=0, flatten=0)`, so the opcode multiset, the block count, the literals in their slots and the variable/list counts are the plain build's. Measured on a 15-block probe: plain 15 blocks / 2 vars / 1 list, `hideObjectNames` 15 / 2 / 1 with `s0`, `v1`, `v2`, `doObfuscation` 125 / 11 / 4 with twelve `control_if` state guards and a pooled literal | ✅ |
 | 14.2 | Names stay wired | `obfuscate.py` `_rename_block` / `_rename_monitor` / `_rename_state_picker` | variable/list references, monitors, comment keys, JSON list pickers follow the rename; ids and block structure unchanged | ✅ |
 | 14.2a | Broadcasts, costume/sound names, proccodes and text data stay | `obfuscate.py` | measured on the NotePlayer: renaming broadcasts broke `join(module, ".prop")` dispatch, so they are excluded | ✅ |
 | 14.1a | Numbered names | `obfuscate.py` `_number_state` / `_number_proccodes` / `_number_broadcasts` | variables and lists share one `v%d` counter across every scope, custom blocks are `p%d`, messages `c%d`; the numbers are shuffled so a decoy is not "the one at the end" | ✅ |

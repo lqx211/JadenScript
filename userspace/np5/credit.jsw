@@ -1,0 +1,40 @@
+// The credit line, bottom left of the picture: who wrote the player and where to
+// find them.
+//
+// It is a costume and not pen strokes, and that is a performance decision, not a
+// stylistic one: ninety characters of the proportional face is about seven
+// thousand runs, so drawing it on the pen layer every frame cost three times what
+// the whole 3D scene costs (measured with `tools/np5_probe.js`: 2,387 strokes a
+// frame without it, 9,116 with). A sprite is composited by the renderer for
+// nothing.
+//
+// The picture comes from `tools/credit_image.py`, which reads the same baked
+// tables the pen text does -- so the credit is set in the same face as the pages,
+// not in a second one that would have to be kept in step.
+//
+// It hangs off the keyboard's back edge (`Piano.creditY`, written by the frame
+// loop) rather than off the stage, so it stays clear of the keys at any stage
+// size and in either view, and it hides while a page is up: the pages own the
+// stage.
+credit: x=0, y=0, size=100, direction=90, show=0;
+class credit {
+    // Inside the class, which is where a costume belongs: a top-level import is
+    // a list or a variable (`.jsa`, `.jsv`, `.jsl`) and nothing else.
+    import "assets/credit.png" as "credit";   // costume centerx=0 centery=9 res=2
+
+    metadata greenFlag pos 0,0;
+    public void greenFlag() {
+        while (1) {
+            Control.wait(0);
+            if (Home.open == 1 || Set.open == 1 || Daw.on == 1 || Screen.w < 1) {
+                Looks.hide();
+            } else {
+                // The left edge, eight pixels in from the stage's own: the
+                // costume's rotation centre is its left edge, so the position is
+                // where the text starts rather than where its middle is.
+                Motion.setXY(Screen.w / -2 + 8, Piano.creditY);
+                Looks.show();
+            }
+        }
+    }
+}

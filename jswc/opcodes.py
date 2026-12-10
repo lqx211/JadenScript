@@ -468,6 +468,11 @@ EXTENSION_URLS: dict[str, str] = {
     # a project that presses keys runs on any machine with no project server --
     # and it needs no camera, so the sandbox is not the issue this time.
     "cubesterKeySimulation": "https://extensions.turbowarp.org/CubesterYT/KeySimulation.js",
+    # Pen+, from the same host: triangles (solid, textured, shader-drawn),
+    # render targets, cubemaps and an image library drawn into the pen layer
+    # through WebGL. `penP` is the extension's own id, so an imported project
+    # and a JadenScript build name the same blocks.
+    "penP": "https://extensions.turbowarp.org/obviousAlexC/penPlus.js",
 }
 
 #: Extension URL prefixes TurboWarp loads without a permission prompt.

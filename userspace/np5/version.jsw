@@ -1,0 +1,28 @@
+// ---- version ---------------------------------------------------------------
+//
+// The one place a version number lives in this project. The settings page reads
+// it, and nothing else spells a version out -- so bumping a release is editing
+// this file and no other line of the player.
+//
+//     V5.2 Beta 1      version "5.2"   isBeta 1   beta 1   isRelease 0
+//     V5.2 Beta 2      ...             isBeta 1   beta 2
+//     V5.2 Release     ...             isBeta 0              isRelease 1
+//     V5.3 Beta 1      version "5.3"   isBeta 1   beta 1
+//
+// The flags are kept apart from the name on purpose: `isRelease` alone answers
+// "does this build ship", `beta` tells two betas of the same version apart in a
+// screenshot, and a person bumping a version should not also have to spell the
+// display name right. The name the page draws is built from these three by
+// `settingsVersion` in settings.jsw, into `Meta.name`.
+//
+// Why Stage variables and not a class of their own: in Scratch a sprite's
+// variables are private to that sprite, so a `class metadata` in a file of its
+// own would be a thirteenth sprite whose numbers the settings page -- which
+// lives in `piano` -- could not read back, and a custom block could not be
+// called across targets to fetch them either. This file is included inside the
+// Stage in main.jsw, which is what makes the four of them global.
+public Meta.version = "5.2";        // the number a release is named for
+public Meta.isRelease = 0;          // 1 when this build is the release
+public Meta.isBeta = 1;             // 1 while the version is still a beta
+public Meta.beta = 6;               // which beta of `Meta.version`
+public Meta.name = "";              // "V5.2 Beta 3" -- the string the page draws

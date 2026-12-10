@@ -30,6 +30,27 @@ commands:
 
 ---
 
+## 0. Minify a project.json
+
+```bash
+jswc minify build/np5.sb3 -o build/np5-min.sb3
+jswc minify project.json -o project-min.json --require
+```
+
+Rewrites the ids (shortest first, in reference order) and drops the fields the
+VM reads as absent, then reports Scratch's sharing limits. It does not touch the
+assets, the block graph or the variable names, so the project loads and runs
+exactly as it did; `--require` is for a pipeline that would rather fail than
+produce something Scratch will refuse. The same pass is what `build --minify`
+runs, and [`MINIFY.md`](./MINIFY.md) has the measurements.
+
+`tools/size_report.py` (`make np5-size`) answers *where* the bytes are: the
+project split into its state (the baked song's lists) and its code (blocks per
+sprite), with the largest lists and opcodes beside it and both Scratch limits at
+the top. It exits 1 when a project is over either one, so it can gate a build.
+
+---
+
 ## 1. Compile
 
 ```bash
@@ -58,6 +79,9 @@ Useful flags:
 | --- | --- |
 | `-o/--output PATH` | where to write (default: next to the source, `.sb3`) |
 | `--project-json` | write an unzipped `project.json` instead of a zip |
+| `--minify` | shrink `project.json` (short ids, no default fields) and report Scratch's two limits — see [`MINIFY.md`](./MINIFY.md) |
+| `--minify-require` | with `--minify`: fail the build when `project.json` or any asset is over Scratch's limit |
+| `--minify-require` | with `--minify`: fail the build when the project is over those limits |
 | `--html` | also write a standalone `.html` (TurboWarp Packager; needs `npm install`) |
 | `--html-title TEXT` | page title for the `--html` file (default: the file name) |
 | `--locals sprite\|thread` | where bare variables live (`thread` needs `lmsTempVars2`) |
@@ -169,6 +193,28 @@ jswc build machine.jsw -o build/debug.sb3 -D TRACE
 
 `check` accepts both flags too, so the editor's fast pass answers a question
 about the same text the build will compile — see §3.
+
+A `--target scratch` build refuses the extensions no Scratch build can run
+(`E0090` for the return block, `E0091` for Pen+); the project is not written at
+all rather than written broken. [`PENPLUS.md`](./PENPLUS.md) is the reference
+for the largest of them.
+
+`hideObjectNames` is `doObfuscation`'s rename half on its own: variables,
+lists, custom block labels, broadcast names and sprites become `v0`/`p0`/`c0`/
+`s0`, and nothing else about the project changes -- no decoys, no string pools,
+no integer constants, no state machines. That is what a *release* build wants
+when the decoys are the thing standing between the project and an upload:
+
+```bash
+jswc build userspace/np5/main.jsw -o build/np5-release.sb3 --enable hideObjectNames
+# 15,524 blocks, project.json 5.68 MB, 131 MB on disk
+jswc build userspace/np5/main.jsw -o /tmp/obf.sb3 --enable doObfuscation
+# 19,765 blocks, project.json 6.65 MB, the same 131 MB
+```
+
+Neither makes the note player uploadable -- its bank is 130 MB of WAV, and the
+JSON is still over 5 MB -- so `make np5-upload` adds the two passes that do:
+`--minify` and `tools/scratch_slim.py`.
 
 `jswc features` prints the current list:
 

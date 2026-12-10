@@ -5806,8 +5806,17 @@ class Cpu {
             }
             getReg32(_tRm);
             if (_tReg == 0) { writeCr0(v); }
-            if (_tReg == 2) { cr2 = v % 65536; }
-            if (_tReg == 3) { cr3 = v % 65536; }
+            /* A control register is thirty-two bits. CR3 is the *page
+             * directory's physical address* and CR2 is a faulting linear
+             * address; truncating either to sixteen bits put the kernel's page
+             * tables at physical zero -- the interrupt table -- so every
+             * translation after `mov cr3` was nonsense, the first access
+             * through the new map faulted, and the machine triple faulted
+             * before Linux could print. The model never had this mask, which is
+             * why the harness was happy; only a real kernel's CR3 is above
+             * 64 KiB. */
+            if (_tReg == 2) { cr2 = v % 4294967296; }
+            if (_tReg == 3) { cr3 = v % 4294967296; }
             if (_tReg == 4) { cr4 = v % 4294967296; }
             return;
         }

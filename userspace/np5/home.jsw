@@ -1,0 +1,1095 @@
+// The menu: what the player shows before it shows anything else.
+//
+// A song used to start the moment the green flag was clicked, with the loader's
+// paste box in the way of it. That is the right answer for a player somebody
+// already knows how to drive, and the wrong one for the same reason a video
+// player does not start at the first frame: the file is not necessarily the one
+// you wanted, and nothing on the screen says which one it is. So the player
+// opens here instead, with the song it is holding -- its name and its size --
+// named on the left, and the four things a reader can do with it on the right.
+//
+//   Start Playing   close the menu and play what is loaded
+//   Load MIDI       the load screen, which opens the loader's paste box and then
+//                   says whether the parse worked (this file, `homeLoad`)
+//   Settings        the page in settings.jsw
+//   How To Use      four pages of keys and screens, for a reader with no pointer
+//
+// It is drawn with the page engine in pte.inc.jsw, on the same pen layer and at
+// the same 1 : 1 pixel size as the settings page, so the two pages cannot drift
+// apart: a reader who learns one has learned the other.
+//
+// It is a *body include* of class piano, like settings.jsw, because a pen layer
+// belongs to one sprite and a block can only run on the sprite that owns it.
+//
+// The menu comes back when the song ends (see `core.jsw`'s green flag), which is
+// also what makes "play that one again" a matter of pressing Enter twice.
+
+private _hmK;                      // the key down now
+private _hmX;                      // the pointer, in design pixels
+private _hmY;
+private _hmI;                      // the item under the pointer, 0 for none
+private _hmB;                      // 1 while it is on the help page's back link
+private _hmInk;                    // the colour of the thing being drawn
+private _hmS;                      // a string being built
+private _hmA;                      // ... a second one, and the ring's angle
+private _hmSc;                     // the size of the menu item being drawn
+private _hmY2;                     // the baseline of the thing being drawn
+private _hmC;                      // the left column's width
+private _hmN;                      // a counter
+
+// "How To Use", as data: seven rows a page, four pages. A row is a key and what
+// it does, so the page reads as a table rather than as a paragraph -- and the
+// text is here rather than in the drawing code because it is the part that
+// changes: `Home.hp` is which page is being read, `Help.at` where each starts.
+//
+// The case markers are the pen face's own: "^" keeps a word in capitals (^MIDI)
+// and "~" forces the next letter lowercase, which is the only way to write
+// "kB" or "@lqx211" -- a Scratch string cannot say which case a letter is in.
+public Help.key = [
+    "|Up / |Down", "|Enter", "Load ^MIDI", "Settings", "How to use", "|Esc", "|Click",
+    "Why", "So", "make", "Paste", "Empty", "Name", "Hex",
+    "Top left", "Bars", "|S", "|Up / |Down", "|F  |D", "|V  |L", "|Q |Space |P",
+    "|Up / |Down", "|Left / |Right", "|Space", "|Enter", ", .", "|Wheel", "|S  |Esc"
+];
+public Help.do = [
+    "Choose an item, |Enter opens it",
+    "Play the loaded file from bar one",
+    "Paste a song in as text -- page 2",
+    "Every switch this player has -- page 4",
+    "This page: |Left / |Right turns it",
+    "Back to the menu from here",
+    "A pointer works everywhere too",
+    "A project cannot open a file",
+    "A song arrives as text, not as a file",
+    "np5-hex ^SONG=x.mid copies it",
+    "Click the box, paste, press |Enter",
+    "An empty box keeps the loaded song",
+    "The left side names what loaded, and its size",
+    "Paste ^Hex, not ^Base64: 0 equals a space",
+    "Clock, ^BPM, ^FPS, voices, the file",
+    "Are notes; a key lights while it sounds",
+    "Opens settings; so does the corner icon",
+    "Tilt the ^3D roll; |V lays it flat",
+    "Thins notes; the debug read-out",
+    "A bar each way; with |Shift, eight",
+    "^3D, flat or the ^DAW; |L lists events in it; |Q stops, |Space holds, |P silences",
+    "Move through the rows",
+    "Lower or raise the value",
+    "Turns a switch on or off",
+    "Types a number into the row",
+    "Previous or next section",
+    "Scrolls the list; dragging does too",
+    "Closes the page, back to the |Player"
+];
+public Help.keyZh = [
+    "|上 / |下", "|回车", "载入 ^MIDI", "设置", "使用方法", "|Esc", "|点击",
+    "为什么", "怎么", "弄", "粘贴", "空", "名字", "十六进制",
+    "左上角", "小节", "|S", "|上 / |下", "|F  |D", "|V  |L", "|Q 空格 |P",
+    "|上 / |下", "|左 / |右", "空格", "回车", ", .", "|滚轮", "|S  |Esc"
+];
+public Help.doZh = [
+    "选一项，|回车 打开",
+    "从第一小节播放载入的文件",
+    "把歌曲当文本粘进来 —— 第 2 页",
+    "这个播放器的每一个开关 —— 第 4 页",
+    "这一页：|左 / |右 翻页",
+    "从这一页回到菜单",
+    "鼠标指针哪里都能用",
+    "项目没法打开文件",
+    "歌曲是以文本来的，不是文件",
+    "np5-hex ^SONG=x.mid 会复制它",
+    "点方框、粘贴、按 |回车",
+    "空方框会保留已载入的歌",
+    "左边写载入了什么，还有它多大",
+    "粘 ^Hex，不是 ^Base64：0 等于空格",
+    "时钟、^BPM、^FPS、声部、文件",
+    "是音符；响的时候琴键会亮",
+    "打开设置；左上角的图标也行",
+    "倾斜 ^3D 卷帘；|V 放平",
+    "抽稀音符；调试读数",
+    "一次一小节；按住 |Shift 是八小节",
+    "^3D、平面或 ^DAW；|L 在里面列事件；|Q 停，|空格 暂停，|P 静音",
+    "在行间移动",
+    "调低或调高数值",
+    "打开或关闭一个开关",
+    "给这一行输入一个数",
+    "上一段或下一段",
+    "滚动列表；拖动也行",
+    "关掉这一页，回到播放器"
+];
+// Where each of the four pages starts, 1-based, and how many rows a page shows.
+public Help.at = [1, 8, 15, 22];
+public Help.rows = 7;
+
+// The four items, in the order they are drawn. `homeAct` is what each one does,
+// so this is the whole menu: a fifth item is a name here, a branch there, and
+// one more in the wrap below.
+// The four items, in the interface's language. Two branches rather than a table
+// of keys: the strings are literals, the face decides case by rule, and a lookup
+// would have to be a list of pairs to say exactly the same thing more slowly.
+private void homeItemName(n) { // warp
+    if (n == 1) {
+        _hmS = "Start Playing";
+        if (Set.lang == 1) {
+            _hmS = "开始播放";
+        }
+    } elif (n == 2) {
+        _hmS = "Load ^MIDI";
+        if (Set.lang == 1) {
+            _hmS = "载入 ^MIDI";
+        }
+    } elif (n == 3) {
+        _hmS = "Settings";
+        if (Set.lang == 1) {
+            _hmS = "设置";
+        }
+    } else {
+        _hmS = "How To Use";
+        if (Set.lang == 1) {
+            _hmS = "使用方法";
+        }
+    }
+}
+
+// The language control: a globe and its two names, bottom left, above the keys
+// it is not one of. It is on the menu rather than in the list because the list is
+// what a song is chosen from, and this is not a song.
+private void homeGlobeCtl() { // warp
+    _hmInk = "#4f6072";
+    if (Home.langHit == 1) {
+        _hmInk = "#9fb2c4";
+    }
+    homeGlobe(56, Screen.h - 44, _hmInk);
+    pageText("Language & 语言", 68, Screen.h - 40, _hmInk, 0.95);
+}
+
+private void homeGlobe(x, y, ink) { // warp
+    // A ring with a meridian and an equator. At fourteen pixels that is the only
+    // globe there is; anything else is a smudge.
+    pageFill(ink, x - 7, y - 7, x + 7, y + 7);
+    pageFill(Term.paper, x - 5.5, y - 5.5, x + 5.5, y + 5.5);
+    pageRule(ink, x - 6, y, x + 6, y, 1.2);
+    pageRule(ink, x, y - 6, x, y + 6, 1.2);
+}
+
+// The language page: the whole screen, two answers in the middle, and OK under
+// them -- the shape a first-run screen has, not a window over the menu.
+private void homeLang() { // warp
+    pageText("Language & 语言", 48, 104, "#f4f7fa", 1.8);
+    pageRule("#1b2530", 48, 128, Pte.wide - 48, 128, 1);
+    tr("Choose the language of the interface.", "选择界面语言。");
+    pageText(_tr, 48, 152, "#6c7d90", 0.9);
+    // The two answers sit on the screen's own middle, and the pointer's bands are
+    // the same two numbers rather than a copy of them (`_hmY` is scratch the
+    // pointer overwrites before it looks at anything).
+    homeLangRow(0, "English", Screen.h / 2 - 10);
+    homeLangRow(1, "中文（简体）", Screen.h / 2 + 42);
+    // OK, under the two, where the eye goes last.
+    _hmX = Pte.wide / 2;
+    _hmY2 = Screen.h - 74;
+    _hmInk = "#1d2733";
+    if (Home.ok == 1) {
+        _hmInk = "#27435c";
+    }
+    pageFill(_hmInk, _hmX - 58, _hmY2, _hmX + 58, _hmY2 + 34);
+    pageRule("#3a4a5c", _hmX - 58, _hmY2, _hmX + 58, _hmY2, 1);
+    pageRule("#3a4a5c", _hmX - 58, _hmY2 + 34, _hmX + 58, _hmY2 + 34, 1);
+    pageTextCenter("^OK", _hmX, _hmY2 + 23, "#e6eef7", 1.1);
+    tr("Click  Choose      Enter  ^OK", "点击  选择      回车  确定");
+    pageTextRight(_tr, Pte.wide - 48, Screen.h - 22, "#3f4d5c", 0.8);
+}
+
+private void homeLangRow(i, s, y) { // warp
+    _hmInk = "#7f95a8";
+    if (Home.lang == i) {
+        _hmInk = "#f4f7fa";
+        pageRule("#4da3ff", 48, y - 16, 48, y + 4, 2.5);
+    }
+    pageText(s, 64, y, _hmInk, 1.5);
+}
+
+// The baseline of item `n`, in design pixels. The block of four is centred on the
+// stage, so a tall stage puts the menu in the middle of it -- the same place a
+// person looks first -- and a 360-tall one still has room for the four.
+private void homeItemY(n) { // warp
+    _hmY2 = Screen.h / 2 - 66 + (n - 1) * 44;
+}
+
+// Opening it, from the green flag and from the end of a song. The fade starts
+// here rather than in the frame that paints it, so the two callers cannot
+// disagree about how a menu appears: out of the backdrop, over a fifth of a
+// second.
+public void homeShow() { // hook: broadcast Home.show
+    // The version string is built from the flags in version.jsw by the settings
+    // page's own block -- the menu shows it too, and the menu is what a reader
+    // sees first, before the page has ever been opened.
+    settingsVersion();
+    Home.open = 1;
+    Home.sel = 1;
+    Home.page = 0;
+    Home.hover = 0;
+    Home.back = 0;
+    Home.down = 0;
+    Set.leave = 0;
+    Set.fade = 100;
+    Set.fadeFrom = 100;
+    Set.fadeTo = 0;
+    Set.fadeAt = Sensing.timer();
+    Set.dirty = 1;
+}
+
+// ... and closing it, once the fade has taken it off the screen. The picture
+// below has to be repainted whole: the menu covered the stage, including the
+// strip the HUD keeps between frames.
+private void homeShut() { // warp
+    Home.open = 0;
+    Piano.fullClear = 1;
+    Piano.hudDirty = 1;
+    Piano.drawn = -1;
+    Set.dirty = 1;
+}
+
+// Handing the stage back to the player, through the fade.
+private void homeLeave() {
+    Set.leave = 1;
+    Set.fadeFrom = Set.fade;
+    Set.fadeTo = 100;
+    Set.fadeAt = Sensing.timer();
+}
+
+private void homeAct(n) {
+    if (n == 1) {
+        // Nothing to play. The built-in song is always one, so this is the
+        // make-with-no-song case -- and fading out to an empty roll would look
+        // like a player that had crashed.
+        if (Song.notes < 1) {
+            return;
+        }
+        homeLeave();
+        return;
+    }
+    if (n == 2) {
+        // The load screen first: the box it opens is modal and the parse behind
+        // it can take seconds, so there has to be something on the layer that
+        // says the player is working rather than stuck. `Load.busy` is set here
+        // and not only in the loader because the broadcast is queued -- the very
+        // next frame would otherwise see a load that had never started and call
+        // it finished.
+        Home.page = 2;
+        Home.load = 0;
+        Home.ok = 0;
+        Home.okDown = 0;
+        Home.stage = 0;
+        Home.stageAt = Sensing.timer();
+        Load.busy = 1;
+        Load.error = 0;
+        Load.none = 0;
+        Set.dirty = 1;
+        Control.broadcast("Music.load");
+        return;
+    }
+    if (n == 3) {
+        // The page opens *over* the menu, and `Home.open` stays 1 while it is up
+        // so that closing the page comes back here rather than to the roll.
+        settingsOpen();
+        return;
+    }
+    Home.page = 1;
+    Home.hp = 1;
+    Home.hover = 0;
+    Set.dirty = 1;
+}
+
+// Keys and pointer, once a frame. The edge detector is the settings page's own
+// (`Set.held`), so a key that opened the page is not seen again by this one on
+// the frame it closes -- and holding an arrow does not run the cursor off.
+// The load screen's own tick: what the loader left behind, read the frame it
+// stops being busy. Nothing here needs the keyboard, so it runs before the key
+// edge detector -- and before the early return for the paste box, which is up
+// for the first half of the load.
+private void homeLoadPoll() { // warp
+    // The display runs on its own clock. The parse is a warp block -- the four
+    // stages can all happen inside one frame -- so a screen that simply showed
+    // `Load.stage` would show the last one and nothing else. Instead each step
+    // is held for `Set.stageSec` before the next is drawn, and the result waits
+    // for the last step to have had its turn.
+    if (Sensing.timer() - Home.stageAt < Set.stageSec) {
+        return;
+    }
+    if (Home.stage < Load.stage) {
+        Home.stage += 1;
+        Home.stageAt = Sensing.timer();
+        Set.dirty = 1;
+        return;
+    }
+    // The filter question, and the page that answers it. A black MIDI is parsed
+    // with the question open (`Load.needChoice`), and the pass behind an answer
+    // holds `Load.busy` up the way the parse does, so the same poll covers both.
+    if (Load.needChoice == 1) {
+        if (Home.load != 3) {
+            Home.load = 3;
+            Home.filterSel = Player.filterMode + 1;
+            Home.filterHit = 0;
+            Home.okDown = 0;
+            Set.dirty = 1;
+        }
+        return;
+    }
+    if (Home.load != 0 && Home.load != 4) {
+        return;
+    }
+    if (Load.busy == 1) {
+        return;
+    }
+    // The pass is quick for a small file -- a few slices -- and a page that
+    // appears and vanishes inside a tenth of a second reads as a flicker rather
+    // than as work, so it is held for a moment whether the work took one or not.
+    if (Home.load == 4 && Sensing.timer() - Home.pruneAt < 0.4) {
+        return;
+    }
+    if (Load.none == 1) {
+        // Nothing was pasted: not a failure, and not something to announce. The
+        // box was cancelled and the menu is where the reader still is.
+        homeLoadDone();
+        return;
+    }
+    Home.okAt = Sensing.timer();
+    if (Load.error == 0) {
+        Home.load = 1;
+        Home.sel = 1;              // what a reader wants next is to play it
+    } else {
+        Home.load = 2;
+        Home.loadErr = Load.error;
+        Home.sel = 2;              // ... or to try the paste again
+    }
+    Set.dirty = 1;
+}
+
+// The answer, taken from the page. "Do not filter" is a page and a result and
+// nothing else; the other two start the loader's pass, which holds `Load.busy`
+// up from the moment it is asked for -- set here as well, because the broadcast
+// is queued and the next frame would otherwise see the old value and call the
+// pass finished before it started.
+private void homeFilterApply() {
+    Player.filterMode = Home.filterSel - 1;
+    Load.needChoice = 0;
+    Home.okAt = Sensing.timer();
+    if (Player.filterMode == 0) {
+        Home.load = 1;
+        Home.sel = 1;
+    } else {
+        Home.load = 4;
+        Home.pruneAt = Sensing.timer();
+        Load.busy = 1;
+        Load.pruneStage = 0;
+        Load.prunePct = 0;
+        Load.pruneEta = -1;
+        Load.dropped = 0;
+        Load.pruned = 0;
+        Control.broadcast("Music.filter");
+    }
+    Set.dirty = 1;
+}
+
+// Back to the menu, whatever the screen was showing.
+private void homeLoadDone() {
+    Home.page = 0;
+    Home.load = 0;
+    Home.ok = 0;
+    Home.okDown = 0;
+    Home.filterHit = 0;
+    Set.dirty = 1;
+}
+
+private void homePoll() { // warp
+    if (Home.page == 2) {
+        homeLoadPoll();
+    }
+    if (Load.ask == 1) {
+        Set.held = "";             // the input box owns the keyboard
+        Home.arm = 0;              // ... and nothing of ours is armed
+        return;
+    }
+    // The three keys the load screen answers to, added up: a frame with none of
+    // them down is the one that arms it. `key pressed?` is a boolean and a sum of
+    // booleans is the count of them that are true.
+    _hmC = Sensing.keyPressed("enter") + Sensing.keyPressed("space") + Sensing.keyPressed("escape");
+    if (Home.arm == 0 && _hmC == 0) {
+        Home.arm = 1;
+    }
+    homePointer();
+    _hmK = "";
+    if (Sensing.keyPressed("up arrow")) {
+        _hmK = "u";
+    } elif (Sensing.keyPressed("down arrow")) {
+        _hmK = "d";
+    } elif (Sensing.keyPressed("left arrow")) {
+        _hmK = "l";
+    } elif (Sensing.keyPressed("right arrow")) {
+        _hmK = "r";
+    } elif (Sensing.keyPressed("enter")) {
+        _hmK = "e";
+    } elif (Sensing.keyPressed("space")) {
+        _hmK = "_";
+    } elif (Sensing.keyPressed("escape")) {
+        _hmK = "esc";
+    } elif (Sensing.keyPressed("s")) {
+        _hmK = "s";                // the settings page is reachable from here too
+    } elif (Sensing.keyPressed("g")) {
+        _hmK = "g";                // ... and the language page, for the keyboard
+    }
+    if (_hmK == Set.held) {
+        return;
+    }
+    Set.held = _hmK;
+    if (_hmK == "") {
+        return;
+    }
+    if (_hmK == "s") {
+        settingsOpen();
+        return;
+    }
+    if (Home.page == 2) {
+        if (Home.arm == 0) {
+            return;                // a key is still down: it was the box's
+        }
+        if (Home.load == 3) {
+            // The filter question: three rows, one answer. Escape is "do not
+            // filter" rather than "back", because the paste already happened and
+            // there is nothing to go back to.
+            if (_hmK == "u") {
+                Home.filterSel -= 1;
+                if (Home.filterSel < 1) {
+                    Home.filterSel = 3;
+                }
+                Set.dirty = 1;
+            } elif (_hmK == "d") {
+                Home.filterSel += 1;
+                if (Home.filterSel > 3) {
+                    Home.filterSel = 1;
+                }
+                Set.dirty = 1;
+            } elif (_hmK == "e" || _hmK == "_") {
+                homeFilterApply();
+            } elif (_hmK == "esc") {
+                Home.filterSel = 1;
+                homeFilterApply();
+            }
+            return;
+        }
+        if (Home.load == 4) {
+            return;                // the pass is running: nothing to press
+        }
+        // The load screen has one control -- OK, once there is a result -- and
+        // Escape abandons the wait. The parse is on the loader's own thread, so
+        // leaving the screen does not cancel it: it finishes and the menu shows
+        // whatever it loaded, which is the only thing a cancel could do anyway.
+        if (_hmK == "esc") {
+            homeLoadDone();
+        } elif ((_hmK == "e" || _hmK == "_") && Home.load > 0) {
+            homeLoadDone();
+        }
+        return;
+    }
+    if (Home.page == 3) {
+        // Two answers and an OK: the arrows move the answer, Enter takes it, and
+        // Escape leaves it as it was.
+        if (_hmK == "u" || _hmK == "d") {
+            if (Home.lang == 0) {
+                Home.lang = 1;
+            } else {
+                Home.lang = 0;
+            }
+            Set.dirty = 1;
+        } elif (_hmK == "e" || _hmK == "_") {
+            homeLangTake();
+        } elif (_hmK == "esc") {
+            Home.page = 0;
+            Set.dirty = 1;
+        }
+        return;
+    }
+    if (Home.page == 1) {
+        // The help has two controls: the page and the way back.
+        if (_hmK == "esc" || _hmK == "e" || _hmK == "_") {
+            Home.page = 0;
+            Set.dirty = 1;
+        } elif (_hmK == "l") {
+            Home.hp -= 1;
+            if (Home.hp < 1) {
+                Home.hp = 4;
+            }
+            Set.dirty = 1;
+        } elif (_hmK == "r") {
+            Home.hp += 1;
+            if (Home.hp > 4) {
+                Home.hp = 1;
+            }
+            Set.dirty = 1;
+        }
+        return;
+    }
+    if (Set.leave == 1) {
+        return;                    // already going: the menu is on its way out
+    }
+    if (_hmK == "u") {
+        Home.sel -= 1;
+        if (Home.sel < 1) {
+            Home.sel = 4;
+        }
+        Set.dirty = 1;
+    } elif (_hmK == "d") {
+        Home.sel += 1;
+        if (Home.sel > 4) {
+            Home.sel = 1;
+        }
+        Set.dirty = 1;
+    } elif (_hmK == "g") {
+        homeLangOpen();
+    } elif (_hmK == "e" || _hmK == "_") {
+        homeAct(Home.sel);
+    }
+}
+
+// Opening it: the cursor starts on the language in force, so Enter twice is
+// "leave it alone" rather than a coin toss.
+private void homeLangOpen() { // warp
+    Home.page = 3;
+    Home.lang = Set.lang;
+    Home.ok = 0;
+    Set.dirty = 1;
+}
+
+// Taking the answer: the menu behind it is repainted in the language that was
+// just chosen, which is the only visible proof the page did anything.
+private void homeLangTake() { // warp
+    Set.lang = Home.lang;
+    Home.page = 0;
+    Home.ok = 0;
+    Set.dirty = 1;
+}
+
+// Where the pointer is. An item is a band 44 pixels tall across the right half of
+// the stage: the text is short and right-aligned, so hit-testing the ink would
+// make a reader aim at a word.
+private void homePointer() { // warp
+    pageLayout();
+    _hmX = Sensing.mouseX / Pte.k + Pte.wide / 2;
+    _hmY = (Screen.h / 2 - Sensing.mouseY) / Pte.k;
+    _hmI = 0;
+    _hmB = 0;
+    Home.ok = 0;
+    if (Home.page == 2) {
+        if (Home.load == 3) {
+            // Three bands, the heights the painter uses: the cursor can be moved
+            // with the pointer as well as the arrows, and a click answers.
+            _hmB = 0;
+            if (_hmY > 178 && _hmY < 178 + 3 * 54) {
+                _hmI = Operators.math("floor", (_hmY - 178) / 54) + 1;
+                if (_hmI < 1 || _hmI > 3) {
+                    _hmI = 0;
+                } else {
+                    Home.filterHit = _hmI;
+                }
+            } else {
+                Home.filterHit = 0;
+            }
+        } elif (Home.load > 0 &&
+            // The result's button: one rectangle, centred, a third of the way up
+            // from the bottom, and the same numbers the painter uses.
+            _hmX > Pte.wide / 2 - 60 && _hmX < Pte.wide / 2 + 60 &&
+            _hmY > Screen.h - 72 && _hmY < Screen.h - 38) {
+            Home.ok = 1;
+        }
+    } elif (Home.page == 3) {
+        // The two answers are bands forty pixels tall, laid out where the painter
+        // puts them; the OK is a rectangle under them.
+        Home.langHit = 0;
+        if (_hmX > 48 && _hmX < Pte.wide - 48) {
+            if (_hmY > Screen.h / 2 - 36 && _hmY < Screen.h / 2 + 6) {
+                Home.langHit = 1;
+                _hmI = 1;
+            } elif (_hmY > Screen.h / 2 + 16 && _hmY < Screen.h / 2 + 58) {
+                Home.langHit = 2;
+                _hmI = 2;
+            }
+        }
+        if (_hmX > Pte.wide / 2 - 58 && _hmX < Pte.wide / 2 + 58 &&
+            _hmY > Screen.h - 74 && _hmY < Screen.h - 40) {
+            Home.ok = 1;
+        }
+    } elif (Home.page == 1) {
+        if (_hmY > 82 && _hmY < 118 && _hmX > Pte.wide - 200) {
+            _hmB = 1;
+        }
+    } elif (_hmX > Pte.wide / 2 && Set.leave == 0) {
+        _hmI = Operators.math("floor", (_hmY - (Screen.h / 2 - 92)) / 44) + 1;
+        if (_hmI < 1 || _hmI > 4) {
+            _hmI = 0;
+        }
+    }
+    if (Home.page == 0 && _hmX > 44 && _hmX < 210 &&
+        _hmY > Screen.h - 56 && _hmY < Screen.h - 28 && Set.leave == 0) {
+        Home.globe = 1;
+    } else {
+        Home.globe = 0;
+    }
+    if (_hmI != Home.hover || _hmB != Home.back) {
+        Home.hover = _hmI;
+        Home.back = _hmB;
+        Set.dirty = 1;
+    }
+    if (Sensing.mouseDown()) {
+        if (_hmI > 0 || _hmB == 1 || Home.ok == 1 || Home.globe == 1) {
+            Home.down = 1;
+            if (Home.ok == 1) {
+                Home.okDown = 1;
+            }
+        }
+    } elif (Home.down == 1 && Home.page == 3) {
+        // The language page: a row answers by being chosen, OK answers by
+        // closing -- and a release that drifted off the thing it pressed is
+        // neither, which is the rule every other page uses.
+        Home.down = 0;
+        if (Home.ok == 1) {
+            homeLangTake();
+        } elif (Home.langHit > 0) {
+            Home.lang = Home.langHit - 1;
+            Set.dirty = 1;
+        }
+    } elif (Home.down == 1 && Home.page == 2 && Home.load == 3) {
+        Home.down = 0;
+        if (Home.filterHit > 0) {
+            Home.filterSel = Home.filterHit;
+            homeFilterApply();
+        }
+    } elif (Home.down == 1) {
+        // A release is a click only if it is still on the thing it pressed --
+        // the same rule the settings page's rows use.
+        Home.down = 0;
+        if (Home.okDown == 1) {
+            Home.okDown = 0;
+            homeLoadDone();
+        } elif (_hmI > 0 && Set.leave == 0) {
+            Home.sel = _hmI;
+            homeAct(_hmI);
+        } elif (_hmB == 1) {
+            Home.page = 0;
+            Set.dirty = 1;
+        } elif (Home.globe == 1) {
+            homeLangOpen();
+        }
+    }
+}
+
+// The page. One paint is the whole screen: the paper, then either the menu with
+// the file it is holding beside it, or the keys.
+private void homePage() { // warp
+    pageLayout();
+    pageWash(Term.paper);
+    pageFill(Term.paper, -Pte.band, -Pte.band, Pte.wide + Pte.band, Screen.h + Pte.band);
+    if (Home.page == 2) {
+        homeLoad();
+    } elif (Home.page == 3) {
+        homeLang();
+    } elif (Home.page == 1) {
+        homeHelp();
+    } else {
+        homeTitle();
+        homeMenu();
+        homeGlobeCtl();
+        if (Set.lang == 1) {
+            pageText("上下  选择      ^Enter  打开      |S  设置",
+                     48, Screen.h - 22, "#4f6072", 0.8);
+        } else {
+            pageText("Up/Down  Choose      Enter  Open      S  Settings",
+                     48, Screen.h - 22, "#4f6072", 0.8);
+        }
+        tr("Click Works Too", "也可以直接点");
+        pageTextRight(_tr, Pte.wide - 48, Screen.h - 22, "#3f4d5c", 0.8);
+    }
+}
+
+// The left column: the name of the player and the file it would play. The menu
+// keeps it, because "which song am I about to start" is the question that brought
+// the reader here.
+private void homeTitle() { // warp
+    _hmC = Pte.wide * 0.52 - 48;
+    pageText("Note |Player 5", 48, 104, "#f4f7fa", 2.4);
+    pageText(Meta.name, 48, 130, "#5f7186", 0.95);
+    pageRule("#1b2530", 48, 152, 48 + _hmC, 152, 1);
+    tr("Loaded ^MIDI Information", "已载入的 ^MIDI 信息");
+    pageText(_tr, 48, 188, "#6c7d90", 0.86);
+    tr("Name: \"", "名字：\"");
+    pageCut(join(_tr, join("#", join(Song.title, "\""))), _hmC, 1.05);
+    pageText(Pte.text, 48, 218, "#e6edf4", 1.05);
+    // "kB", not "KB": a kilobyte is a small k. The face decides case by rule,
+    // and a letter after a space begins a word, so both halves have to be said
+    // out loud: "~k" forces the small letter and "^B" the capital.
+    tr("Size: ", "大小：");
+    _hmS = join(_tr, join(Song.kb, " ~k^B"));
+    pageText(_hmS, 48, 244, "#9fb2c4", 1.05);
+}
+
+private void homeMenu() { // warp
+    _hmN = 1;
+    while (_hmN <= 4) {
+        homeItemName(_hmN);
+        homeItemY(_hmN);
+        // The first item is what the screen is for, so it is set at 1.8 em and
+        // the three that follow at 1.3: a menu of four equal lines says the four
+        // are equal, and "start playing" is not the same kind of thing as
+        // "settings".
+        _hmSc = 1.3;
+        if (_hmN == 1) {
+            _hmSc = 1.8;
+        }
+        _hmInk = "#7f95a8";
+        if (_hmN == Home.sel) {
+            _hmInk = "#f4f7fa";
+        }
+        if (_hmN == Home.hover) {
+            _hmInk = "#ffffff";
+        }
+        pageTextRight(_hmS, Pte.wide - 60, _hmY2, _hmInk, _hmSc);
+        if (_hmN == Home.sel) {
+            // The cursor marker, a gap left of the item's own width. An arrow and
+            // not a bar down the side: the menu has no rules of its own, and the
+            // settings page is the one place a bar means "this row".
+            pageWidth(_hmS, _hmSc);
+            pageArrowRight(Pte.wide - 60 - Pte.w - 24, _hmY2 - 5, "#4da3ff");
+        }
+        _hmN += 1;
+    }
+}
+
+// The load screen: a paste is parsed before anything else can happen, and a big
+// file takes seconds. Three states, one layout -- the heading and the rule never
+// move, so the answer appears where the wait was instead of replacing the screen.
+//
+// The spinner is a ring of eight dots with the head one lit: the pen draws it in
+// ten strokes, and the frame loop repaints a page that is animating faster than
+// its usual five times a second while it turns (see `piano.jsw`).
+private void homeLoad() { // warp
+    // The two pages that answer the filter question have headings of their own,
+    // and they *are* this page -- so they are asked first. Drawn after the
+    // heading below they painted their own title straight over "Load MIDI", and
+    // the screen showed both at once, letter on letter.
+    if (Home.load == 3) {
+        homeFilterPage();
+        return;
+    }
+    if (Home.load == 4) {
+        homeFiltering();
+        return;
+    }
+    tr("Load ^MIDI", "载入 ^MIDI");
+    pageText(_tr, 48, 104, "#f4f7fa", 2.4);
+    tr("A ^MIDI File Travels As Text: Paste Its Hex Into The Box",
+       "一个 ^MIDI 文件是以文本走的：把它的十六进制粘进框里");
+    pageText(_tr, 48, 130, "#5f7186", 0.95);
+    pageRule("#1b2530", 48, 152, Pte.wide - 48, 152, 1);
+    if (Home.load == 0) {
+        homeProgress();
+        return;
+    }
+    if (Home.load == 1) {
+        homeTick(Pte.wide / 2, 190);
+        tr("Load Success!", "载入成功！");
+        pageTextCenter(_tr, Pte.wide / 2, 236, "#5fd48a", 1.5);
+        tr("Name: \"", "名字：\"");
+        pageCut(join(_tr, join("#", join(Song.title, "\""))), Pte.wide - 96, 0.9);
+        pageTextCenter(Pte.text, Pte.wide / 2, 258, "#8b9bad", 0.9);
+        // The work, not the animation: the screen paces its steps at a quarter of
+        // a second each, and that time is not the file's. The decoration count is
+        // pre-calculate's own answer -- what it took out of the picture for good.
+        tr("Loaded In ", "载入耗时 ");
+        _hmS = join(_tr, join(Load.ms, " ~m~s"));
+        // What the filter took, by the name of the promise it kept: decoration
+        // alone, or every note the player would have refused.
+        if (Load.pruned > 0) {
+            // Both numbers, because the aggressive answer does two things now:
+            // it deletes the decoration and it *silences* what cannot play.
+            _hmS = join(_hmS, join("  ·  ", join(Load.dropped, " Decoration")));
+            _hmS = join(_hmS, join("  ·  ", join(Load.pruned, " Silent")));
+        } elif (Load.dropped > 0) {
+            _hmS = join(_hmS, join("  ·  Removed ", join(Load.dropped, " Decoration Notes")));
+        }
+        pageCut(_hmS, Pte.wide - 64, 0.9);
+        pageTextCenter(Pte.text, Pte.wide / 2, 278, "#5f7186", 0.9);
+    } else {
+        homeCross(Pte.wide / 2, 190);
+        pageTextCenter(join("Load Failed (Code ", join(Home.loadErr, ")")),
+                       Pte.wide / 2, 236, "#ff6b6b", 1.3);
+        if (Home.loadErr >= 1 && Home.loadErr <= Load.reason.length()) {
+            pageCut(Load.reason.get(Home.loadErr), Pte.wide - 96, 0.95);
+        } else {
+            tr("The Loader Gave Up", "载入器放弃了");
+        pageCut(_tr, Pte.wide - 96, 0.95);
+        }
+        pageTextCenter(Pte.text, Pte.wide / 2, 260, "#e6edf4", 0.95);
+        pageTextCenter(join("Gave Up After ", join(Load.ms, " ~m~s")),
+                       Pte.wide / 2, 280, "#5f7186", 0.9);
+    }
+    homeButton();
+}
+
+// The filter question, on the layer: three answers, one line each, and the
+// reader's own choice under the cursor.
+//
+// It used to be a `Sensing.ask` box -- "Pre-calculate useless notes? [yn]" -- and
+// a box is the wrong shape for it twice over: the two answers a black MIDI needs
+// are three (keep everything, drop what nothing can show, drop what nothing can
+// even sound), and a box cannot say what either of them means. The aggressive
+// answer in particular is a trade the reader can only make with the sentence in
+// front of them: it is the only one that changes what the file *is*.
+private void homeFilterPage() { // warp
+    tr("Black ^MIDI ^Filter", "黑 ^MIDI 过滤");
+    pageText(_tr, 48, 104, "#f4f7fa", 2.4);
+    tr("How Much Of This File Should Be Dropped", "这个文件要丢掉多少");
+    pageText(_tr, 48, 130, "#5f7186", 0.95);
+    pageRule("#1b2530", 48, 152, Pte.wide - 48, 152, 1);
+    _hmN = 0;
+    while (_hmN < 3) {
+        _hmN += 1;
+        homeFilterRow(_hmN);
+    }
+    tr("^Enter Applies  ·  ^Esc Keeps Everything", "^回车 应用  ·  ^Esc 全部保留");
+    pageText(_tr, 48, Screen.h - 40, "#5f7186", 0.85);
+}
+
+// One of the three, and the sentence that says what it costs. The band is 54
+// pixels tall and the painter and the pointer share its numbers, so a click and
+// a cursor cannot disagree about where a row is.
+private void homeFilterRow(n) { // warp
+    _hmY2 = 178 + (n - 1) * 54 + 22;
+    if (n == Home.filterSel) {
+        pageArrowRight(50, _hmY2 - 6, "#4da3ff");
+    }
+    if (n == 1) {
+        tr("Do Not Filter", "不过滤");
+        _hmS = _tr;
+        tr("Keep Every Note The File Wrote -- Slowest, But The Whole Picture",
+           "保留文件写的每一颗音符 —— 最慢，但画面最全");
+        _hmA = _tr;
+        _hmSc = "#8b9bad";
+    } elif (n == 2) {
+        tr("Filter Normally", "普通过滤");
+        _hmS = _tr;
+        tr("Drop The Notes Nothing Can Ever Show -- The Decoration",
+           "丢掉永远画不出来的音符 —— 也就是装饰");
+        _hmA = _tr;
+        _hmSc = "#8b9bad";
+    } else {
+        tr("Filter Aggressively", "彻底过滤");
+        _hmS = _tr;
+        tr("Also Silence The Notes It Can Never Play -- Keeps Every Rectangle",
+           "连永远发不出声的也一起静音 —— 每个方块都留着");
+        _hmA = _tr;
+        _hmSc = "#8b9bad";
+    }
+    _hmInk = _hmSc;
+    if (n == Home.filterSel) {
+        _hmInk = "#f4f7fa";
+    }
+    if (n == Home.filterHit) {
+        pageFill("#151f29", 40, _hmY2 - 24, Pte.wide - 40, _hmY2 + 30);
+        _hmInk = "#ffffff";
+    }
+    pageCut(_hmS, Pte.wide - 96, 1.35);
+    pageText(Pte.text, 70, _hmY2, _hmInk, 1.35);
+    pageCut(_hmA, Pte.wide - 100, 0.85);
+    pageText(Pte.text, 70, _hmY2 + 22, "#5f7186", 0.85);
+}
+
+// The pass itself. A black MIDI is millions of rows and the answer is a second
+// of work, so it says how far along it is, how long is left, and what it has
+// taken out so far -- the numbers the loader keeps (`Load.prune*`).
+private void homeFiltering() { // warp
+    tr("Black ^MIDI ^Filter", "黑 ^MIDI 过滤");
+    pageText(_tr, 48, 104, "#f4f7fa", 2.4);
+    if (Load.pruneStage == 2) {
+        tr("Checking Which Notes It Can Sound", "正在检查哪些音符发得出声");
+    } elif (Load.pruneStage == 3) {
+        tr("Rebuilding The Picture", "正在重建画面");
+    } else {
+        tr("Removing The Decoration", "正在移除装饰");
+    }
+    _hmS = _tr;
+    pageText(_hmS, 48, 130, "#5f7186", 0.95);
+    pageRule("#1b2530", 48, 152, Pte.wide - 48, 152, 1);
+    pageTextCenter(join(Load.prunePct, "%"), Pte.wide / 2, 232, "#f4f7fa", 3.2);
+    // The bar: the frame first, then what is done, so a pass at 0% still shows
+    // how long the whole thing is.
+    _hmX = 120;
+    _hmY2 = 250;
+    pageFill("#1b2530", _hmX, _hmY2, Pte.wide - 120, _hmY2 + 10);
+    if (Load.prunePct > 0) {
+        pageFill("#4da3ff", _hmX, _hmY2,
+                 _hmX + (Pte.wide - 240) * Load.prunePct / 100, _hmY2 + 10);
+    }
+    if (Load.pruneEta >= 0) {
+        _hmS = join("About ", join(Load.pruneEta, " ~s Left"));
+    } else {
+        tr("Estimating The Rest", "正在估算剩余部分");
+        _hmS = _tr;
+    }
+    pageTextCenter(_hmS, Pte.wide / 2, 292, "#5f7186", 0.9);
+    _hmN = Load.dropped + Load.pruned;
+    if (_hmN > 0) {
+        pageTextCenter(join(_hmN, " Notes Removed So Far"), Pte.wide / 2, 314, "#5f7186", 0.85);
+    }
+}
+
+// What the parse is doing, one step at a time. The four steps are the loader's
+// own phases (`Load.stage`), and `homeLoadPoll` is what holds each of them on
+// screen long enough to be read.
+private void homeProgress() { // warp
+    homeSpinner(Pte.wide / 2, 196);
+    if (Home.stage <= 0) {
+        pageTextCenter("Waiting For The Paste", Pte.wide / 2, 242, "#c6d0da", 0.95);
+    } elif (Home.stage == 1) {
+        pageTextCenter("Reading The Hex", Pte.wide / 2, 242, "#c6d0da", 0.95);
+    } elif (Home.stage == 2) {
+        pageTextCenter("Parsing The Events", Pte.wide / 2, 242, "#c6d0da", 0.95);
+    } elif (Home.stage == 3) {
+        pageTextCenter("Voicing The Notes", Pte.wide / 2, 242, "#c6d0da", 0.95);
+    } else {
+        pageTextCenter("Indexing The File", Pte.wide / 2, 242, "#c6d0da", 0.95);
+    }
+    // The bar: four cells, one per step, so "three of four" is counted rather
+    // than measured -- a load that takes ten milliseconds has no width to show.
+    _hmN = 0;
+    while (_hmN < 4) {
+        _hmX = Pte.wide / 2 - 90 + _hmN * 46;
+        if (_hmN < Home.stage) {
+            pageFill("#4da3ff", _hmX, 258, _hmX + 42, 264);
+        } else {
+            pageFill("#1b2530", _hmX, 258, _hmX + 42, 264);
+        }
+        _hmN += 1;
+    }
+    _hmS = join("Step ", Home.stage);
+    pageTextCenter(join(_hmS, " / 4"), Pte.wide / 2, 284, "#4f6072", 0.8);
+}
+
+// The one button on the result screens. `Home.ok` is 1 while the pointer is on
+// it, which is the only hover state this page has.
+private void homeButton() { // warp
+    if (Home.ok == 1) {
+        pageFill("#1b2531", Pte.wide / 2 - 60, Screen.h - 72, Pte.wide / 2 + 60, Screen.h - 38);
+        pageTextCenter("^OK", Pte.wide / 2, Screen.h - 50, "#ffffff", 1.0);
+    } else {
+        pageFill("#151b25", Pte.wide / 2 - 60, Screen.h - 72, Pte.wide / 2 + 60, Screen.h - 38);
+        pageTextCenter("^OK", Pte.wide / 2, Screen.h - 50, "#9fb2c4", 1.0);
+    }
+    pageRule("#4da3ff", Pte.wide / 2 - 60, Screen.h - 72, Pte.wide / 2 + 60, Screen.h - 72, 2);
+}
+
+// Eight dots on a circle, the head one lit, turning once a second and a bit.
+// `Sensing.timer()` is the angle: an animation counted in frames is over before
+// it is seen at 180 frames a second.
+private void homeSpinner(cx, cy) { // warp
+    _hmB = (Sensing.timer() * 300) % 360;
+    _hmN = 0;
+    while (_hmN < 8) {
+        _hmC = _hmB - _hmN * 20;
+        _hmInk = "#2b3a48";
+        if (_hmN == 0) {
+            _hmInk = "#4da3ff";
+        } elif (_hmN < 3) {
+            _hmInk = "#5f7186";
+        }
+        _hmY = cy - 14 * Operators.math("sin", _hmC);
+        _hmX = cx + 14 * Operators.math("cos", _hmC);
+        pageFill(_hmInk, _hmX - 2.5, _hmY - 2.5, _hmX + 2.5, _hmY + 2.5);
+        _hmN += 1;
+    }
+}
+
+// A ring with a tick in it, drawn in over a third of a second. The scale is the
+// animation: it starts at nothing and lands, and the colour comes up with it.
+private void homeTick(cx, cy) { // warp
+    _hmC = (Sensing.timer() - Home.okAt) / 0.3;
+    if (_hmC > 1) {
+        _hmC = 1;
+    }
+    homeRing(cx, cy, 0.4 + 0.6 * _hmC, "#2f7d54");
+    _hmB = 13 * (0.4 + 0.6 * _hmC);
+    _hmInk = "#5fd48a";
+    // A check mark is a valley, not a peak: the pen goes down the short arm to a
+    // vertex *below* the middle and then up the long one. Drawn the other way
+    // round it is a circumflex, which is what the first version was.
+    pageRule(_hmInk, cx - _hmB * 0.55, cy - _hmB * 0.02,
+             cx - _hmB * 0.15, cy + _hmB * 0.42, 3.2);
+    pageRule(_hmInk, cx - _hmB * 0.15, cy + _hmB * 0.42,
+             cx + _hmB * 0.52, cy - _hmB * 0.5, 3.2);
+}
+
+// A ring with a cross in it: the failure's mark, in the same place.
+private void homeCross(cx, cy) { // warp
+    homeRing(cx, cy, 1, "#7d2f2f");
+    _hmInk = "#ff6b6b";
+    pageRule(_hmInk, cx - 5, cy - 5, cx + 5, cy + 5, 3.2);
+    pageRule(_hmInk, cx + 5, cy - 5, cx - 5, cy + 5, 3.2);
+}
+
+// A circle of sixteen short strokes: the pen has no ellipse, and sixteen sides
+// at this size are round.
+private void homeRing(cx, cy, scale, ink) { // warp
+    _hmN = 0;
+    while (_hmN < 16) {
+        _hmA = _hmN * 22.5;
+        _hmX = cx + 17 * scale * Operators.math("cos", _hmA);
+        _hmY = cy - 17 * scale * Operators.math("sin", _hmA);
+        _hmA = (_hmN + 1) * 22.5;
+        pageRule(ink, _hmX, _hmY,
+                 cx + 17 * scale * Operators.math("cos", _hmA),
+                 cy - 17 * scale * Operators.math("sin", _hmA), 1.6);
+        _hmN += 1;
+    }
+}
+
+// The keys, as key / action pairs in two columns: the console's own convention,
+// in the same face as the rest of the page. Four pages rather than one long list,
+// because the smallest stage this runs on holds seven rows -- and a help page
+// that has to be scrolled with no pointer is a help page nobody reads.
+private void homeHelp() { // warp
+    tr("How To Use", "使用方法");
+    pageText(_tr, 48, 104, "#f4f7fa", 2.4);
+    tr("Every Key And Every Screen This Player Has", "这个播放器上的每一个按键和每一屏");
+    pageText(_tr, 48, 130, "#5f7186", 0.95);
+    // The arrow's left edge comes from the label's own width, so the two cannot
+    // overlap however the face is baked.
+    _hmInk = "#6c7d90";
+    if (Home.back == 1) {
+        _hmInk = "#ffffff";
+    }
+    tr("Back  (Esc)", "返回  (Esc)");
+    _hmS = _tr;
+    pageWidth(_hmS, 1.0);
+    pageArrowLeft(Pte.wide - 48 - Pte.w - 12, 100, _hmInk);
+    pageTextRight(_hmS, Pte.wide - 48, 104, _hmInk, 1.0);
+    _hmS = join("Page ", Home.hp);
+    pageTextRight(join(_hmS, join(" / ", Help.at.length())), Pte.wide - 48, 130, "#4f6072", 0.95);
+    pageRule("#1b2530", 48, 152, Pte.wide - 48, 152, 1);
+    // The key column is fixed and the action column is whatever is left: a key
+    // is never longer than "Left / Right", and a table whose left column moved
+    // with its contents would not look like a table.
+    _hmN = 1;
+    while (_hmN <= Help.rows) {
+        _hmY2 = 180 + (_hmN - 1) * 24;
+        _hmC = Help.at.get(Home.hp) + _hmN - 1;
+        if (Set.lang == 1) {
+            pageText(Help.keyZh.get(_hmC), 48, _hmY2, "#f4f7fa", 0.95);
+            pageText(Help.doZh.get(_hmC), 198, _hmY2, "#8b9bad", 0.95);
+        } else {
+            pageText(Help.key.get(_hmC), 48, _hmY2, "#f4f7fa", 0.95);
+            pageText(Help.do.get(_hmC), 198, _hmY2, "#8b9bad", 0.95);
+        }
+        _hmN += 1;
+    }
+    tr("Left/Right  Turn The Page        Esc  Back To The Menu",
+       "左/右  翻页             Esc  回到菜单");
+    pageText(_tr, 48, Screen.h - 22, "#4f6072", 0.8);
+}

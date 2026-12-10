@@ -13,7 +13,7 @@ player needs is already resolved:
 
     EvTick   absolute tick, non-decreasing      (16 ticks per beat)
     EvKind   0 on  1 off  2 program  3 bend  4 cc7  5 cc10  6 tempo  7 cc64
-             8 cc1  9 cc11
+             8 cc1  9 cc11  10 cc0  11 cc32
     EvChan   0..15 (-1 for tempo)
     EvA      note | program | bend-8192 | cc value | bpm
     EvB      velocity
@@ -59,6 +59,14 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# The tool is run both as a module (`python -m tools.midi_to_fl2`) and as a
+# script (`python tools/midi_to_fl2.py`, which is what the Makefile does), and
+# the script form has no `tools` package on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sf2_bank import (  # noqa: E402
+    PERCUSSION_BANK, PERCUSSION_MSB, bank_page, family_span, percussion_program,
+)
+
 KIND_ON = 0
 KIND_OFF = 1
 KIND_PROGRAM = 2
@@ -72,12 +80,25 @@ KIND_CC1 = 8
 #: it for every swell -- CC7 sets the level once at the top of a track and CC11
 #: rides it. Without it those files play flat.
 KIND_CC11 = 9
+#: Bank select, MSB then LSB. A GM2 file picks a variation with CC32 and the
+#: drum kits with CC0 = 120, so the pair has to reach the allocator in tick
+#: order -- a bank select and a program change at the same tick are one
+#: instrument choice, and the note written after them belongs to it.
+KIND_CC0 = 10
+KIND_CC32 = 11
 
-CC_KINDS = {7: KIND_CC7, 10: KIND_CC10, 1: KIND_CC1, 64: KIND_CC64, 11: KIND_CC11}
+CC_KINDS = {0: KIND_CC0, 7: KIND_CC7, 10: KIND_CC10, 1: KIND_CC1, 64: KIND_CC64,
+            11: KIND_CC11, 32: KIND_CC32}
 CC_NAMES = {v: k for k, v in CC_KINDS.items()}
 
 #: One tick is 1/16 of a beat, which is what ``Tick.wait = 4`` means to V4.
 TICKS_PER_BEAT = 16
+
+#: The longest the sustain pedal may hold one note: four beats, a bar of 4/4.
+#: It is what the player's own loader uses (``Load.holdTicks``), and it exists
+#: for files that write the pedal down and never lift it -- without a bound
+#: every note of such a file ends on its last tick, which drains the voice pool.
+HOLD_TICKS = 64
 
 
 @dataclass
@@ -156,13 +177,43 @@ def expand(messages: list[Message], ticks_per_beat: int = TICKS_PER_BEAT, ppq: i
     fl2 = Fl2()
 
     def tick(msg: Message) -> int:
-        return int(round(msg.tick * scale))
+        # Half up, which is Scratch's `round` and therefore the loader's. Python's
+        # `round` is round-half-to-even, so a note exactly on a half tick landed
+        # one tick away from where a pasted copy of the same file played it --
+        # and a tick is enough to cross a program change.
+        return int(msg.tick * scale + 0.5)
 
     def close(note: dict, at: int) -> None:
         note["off"] = max(at, note["on"] + 1)
         notes.append(note)
 
-    for msg in sorted(messages, key=lambda m: (m.tick, m.kind != "off")):
+    def close_held(note: dict, at: int) -> None:
+        """Close a note the pedal was holding, at `at` or a bar past its start.
+
+        The pedal says a note rings until it lifts, and a file is allowed to
+        write the pedal down and never lift it -- `AIR 鸟之诗` from aigei has
+        CC64 = 127 at tick 0 and no up event at all. Then "until it lifts" means
+        until the last tick of the song, every note claimed an id for minutes,
+        and the id pool ran dry half way through the piece. A bar is also where
+        the audio ends: no wave in the bank is longer than two seconds, so the
+        rest of such a hold is a clone and an id spent on silence. The loader
+        bounds a hold the same way (`Load.holdTicks` in `loader.jsw`), so a
+        baked song and a pasted one still play the same notes.
+        """
+        close(note, min(at, note["on"] + HOLD_TICKS))
+
+    # Within one tick: bank select, then the program change, then the notes,
+    # then the note-offs. A note written at the same instant belongs to the
+    # instrument that tick chose, even when the file put the change in a track
+    # after the note -- which is how a GM file that opens with a reset writes
+    # it. Note-offs stay last so a note that starts and ends on one tick has
+    # its start paired before its end.
+    def order(msg: Message) -> tuple[int, int]:
+        if msg.kind == "program" or (msg.kind == "cc" and msg.control in (0, 32)):
+            return msg.tick, 0
+        return msg.tick, 2 if msg.kind == "off" else 1
+
+    for msg in sorted(messages, key=order):
         at = tick(msg)
         if msg.kind == "on":
             key = (msg.chan, msg.note)
@@ -192,7 +243,7 @@ def expand(messages: list[Message], ticks_per_beat: int = TICKS_PER_BEAT, ppq: i
                         if key[0] != msg.chan:
                             continue
                         while notes_:
-                            close(notes_.pop(0), at)
+                            close_held(notes_.pop(0), at)
                         held.pop(key, None)
                 continue
             kind = CC_KINDS.get(msg.control)
@@ -204,23 +255,37 @@ def expand(messages: list[Message], ticks_per_beat: int = TICKS_PER_BEAT, ppq: i
             fl2.add(at, KIND_TEMPO, -1, msg.value, track=msg.track)
 
     end = max([m.tick for m in messages], default=0)
-    end = int(round(end * scale))
+    end = int(end * scale + 0.5)
+    # A note-on with no note-off at all: closed at the end of the file, but never
+    # later than a bar past its own start -- the same bound `close_held` uses, and
+    # for the same reason. A black MIDI is full of note-ons whose offs were never
+    # written, and "until the last tick" draws a bar across the whole piece and
+    # lights the key for the rest of it. The loader bounds it identically
+    # (`Load.holdTicks` in `loader.jsw`), so a paste and a bake still agree.
     for stack in pending.values():
         for note in stack:
-            close(note, end)
+            close(note, min(end, note["on"] + HOLD_TICKS))
     for held_ in held.values():
         for note in held_:
-            close(note, end)
+            close_held(note, end)
 
+    # The renderer's table is built from *every* note, before any audio
+    # thinning. `--thin`/`--voices` are a performance budget for the voice
+    # engine, not a statement about the score: a black MIDI whose audio is
+    # thinned should still draw all of its falling notes, or the art has holes
+    # exactly where the sound was reduced. `Song.notes` (the renderer's loop
+    # bound) is therefore the full count, while the event stream carries the
+    # kept notes only.
+    all_notes = sorted(notes, key=lambda n: n["on"])
     if per_tick or voices:
         notes = thin(notes, per_tick, voices, sustain)
     assign_voices(notes)
     table = sorted(notes, key=lambda n: (n["on"], n["voice"]))
-    fl2.n_ticks = [n["on"] for n in table]
-    fl2.n_lens = [n["off"] - n["on"] for n in table]
-    colour = colour_of(hue, table)
-    fl2.n_keys = [n["note"] for n in table]
-    fl2.n_trks = [colour(n) for n in table]
+    fl2.n_ticks = [n["on"] for n in all_notes]
+    fl2.n_lens = [n["off"] - n["on"] for n in all_notes]
+    colour = colour_of(hue, all_notes)
+    fl2.n_keys = [n["note"] for n in all_notes]
+    fl2.n_trks = [colour(n) for n in all_notes]
     for note in table:
         fl2.add(note["on"], KIND_ON, note["chan"], note["note"], note["vel"], note["voice"],
                 note["off"] - note["on"], colour(note))
@@ -233,8 +298,9 @@ def expand(messages: list[Message], ticks_per_beat: int = TICKS_PER_BEAT, ppq: i
         "thin": per_tick,
         "ticks_per_beat": ticks_per_beat,
         "ppq": ppq,
-        "notes": len(notes),
-        "ticks": max([n["off"] for n in notes], default=0),
+        "notes": len(all_notes),
+        "audio_notes": len(notes),
+        "ticks": max([n["off"] for n in all_notes], default=0),
         "polyphony": max((n["voice"] for n in notes), default=-1) + 1,
         "tempo": next((fl2.a[i] for i, k in enumerate(fl2.kinds) if k == KIND_TEMPO), 120),
     }
@@ -372,7 +438,16 @@ def load_bank(path: Path) -> dict:
             "sprite": sprite_index[preset["sprite"]],
             "notes": preset["notes"],
         }
-    return {"sprites": sprites, "presets": presets, "sprite_index": sprite_index}
+    banks = sorted({bank for bank, _program in presets})
+    # Per bank, the preset that answers for a key the chosen one cannot reach --
+    # the same rule `sf2_bank.render_map` gives the runtime, so a pasted song and
+    # a baked one sound the same.
+    defaults = {}
+    for bank in banks:
+        carried = sorted(program for candidate, program in presets if candidate == bank)
+        defaults[bank] = (bank, 0 if 0 in carried else carried[0])
+    return {"sprites": sprites, "presets": presets, "sprite_index": sprite_index,
+            "banks": banks, "defaults": defaults}
 
 
 def bank_slots(bank: dict) -> tuple[dict, dict]:
@@ -398,8 +473,21 @@ def bank_slots(bank: dict) -> tuple[dict, dict]:
 
 # Scratch clamps the pitch effect to +/-360 tenths of a semitone, and TurboWarp
 # does not. A slot further than this from the note would sound wrong on
-# scratch.mit.edu, so allocation prefers slots inside it.
+# scratch.mit.edu, so allocation prefers slots inside it. (It is reported, never
+# relied on: `MAX_MOVE` is what keeps a note near its own pitch.)
 PITCH_LIMIT = 36.0
+
+#: How much *worse* than the bank's own answer a substitute slot may be, in
+#: semitones. This is the whole difference between a usable polyphony budget and
+#: wrong notes: a thinned bank has samples anything up to a fifth or an octave
+#: apart (before `--max-gap` it was sixteen), so "move this note to a free slot"
+#: can land that far away, and it is heard as a transposed instrument -- on a
+#: crowded black MIDI it happens to tens of thousands of notes. The comparison
+#: has to be *relative* to the ideal slot's own pitch error, because a thinned
+#: bank's ideal is already a few semitones off; a move that is two semitones
+#: worse than that is a detune, and anything further is a wrong note, where
+#: cutting the note the slot was holding is the better trade.
+MAX_MOVE = 2.0
 
 
 def apply_bank(fl2: Fl2, bank: dict) -> None:
@@ -429,6 +517,9 @@ def apply_bank(fl2: Fl2, bank: dict) -> None:
     negotiable.
     """
     program = [0] * 16
+    msb = [0] * 16
+    lsb = [0] * 16
+    banks = bank.get("banks") or sorted({key[0] for key in bank["presets"]})
     roots, slots_of = bank_slots(bank)
     fl2.sprites = [0] * len(fl2.ticks)
     fl2.slots = [0] * len(fl2.ticks)
@@ -441,11 +532,47 @@ def apply_bank(fl2: Fl2, bank: dict) -> None:
     for i, kind in enumerate(fl2.kinds):
         if kind == KIND_PROGRAM:
             program[fl2.chans[i]] = int(fl2.a[i])
+        elif kind == KIND_CC0:
+            msb[fl2.chans[i]] = int(fl2.a[i])
+        elif kind == KIND_CC32:
+            lsb[fl2.chans[i]] = int(fl2.a[i])
         elif kind == KIND_ON:
             chan = fl2.chans[i]
-            key = (128 if chan == 9 else 0, program[chan])
+            # GM2 lets percussion live on any channel, and names it with
+            # CC0 = 120 (XG spells it 126 or 127); channel 10 is the GM1 way of
+            # saying the same thing.
+            percussion = chan == 9 or msb[chan] >= PERCUSSION_MSB
+            if percussion:
+                drum_bank = PERCUSSION_BANK if PERCUSSION_BANK in banks else banks[0]
+                drum_programs = [candidate for bank_number, candidate in slots_of
+                                 if bank_number == drum_bank]
+                key = (drum_bank,
+                       percussion_program(drum_programs, program[chan], lsb[chan]) or 0)
+            else:
+                key = (bank_page(banks, msb[chan], lsb[chan]), program[chan])
             if key not in slots_of:
-                key = (0, program[chan]) if (0, program[chan]) in slots_of else (0, 0)
+                if percussion:
+                    # A kit the bank does not carry is a number it does not
+                    # know: the standard kit answers, never a melodic program
+                    # (which is what `(0, program)` did -- that turned drums
+                    # into a Celesta) and never the nearest kit (that turned a
+                    # marimba into a kick).
+                    kits = sorted(candidate for candidate in slots_of if candidate[0] == key[0])
+                    key = (key[0], 0) if (key[0], 0) in slots_of else (kits[0] if kits else (banks[0], 0))
+                else:
+                    # A melodic program falls back inside its own family -- a
+                    # marimba played by a vibraphone is a mallet, played by the
+                    # bank's first preset it is a piano.
+                    lo, hi = family_span(program[chan])
+                    same = [(abs(candidate[1] - program[chan]), candidate)
+                            for candidate in slots_of
+                            if candidate[0] == key[0] and lo <= candidate[1] <= hi]
+                    if same:
+                        key = min(same)[1]
+                    elif (banks[0], program[chan]) in slots_of:
+                        key = (banks[0], program[chan])
+                    else:
+                        key = (banks[0], 0)
             if key not in slots_of:
                 missing += 1
                 continue
@@ -457,14 +584,30 @@ def apply_bank(fl2: Fl2, bank: dict) -> None:
             # whose rows do not fit `note - root` (a coarse/fine-tuned sample)
             # playing exactly what it asked for.
             ideal, ideal_semis = bank["presets"][key]["notes"][note]
+            if ideal < 0:
+                # The preset cannot reach this key at all -- a kit's unused
+                # notes, a bassoon's bottom octave. The bank's own first preset
+                # answers, which is what `render_map` writes into the runtime's
+                # table; a baked song must not go silent where a pasted one
+                # sounds.
+                borrow = (bank.get("defaults") or {}).get(key[0])
+                borrowed = bank["presets"][borrow]["notes"][note] if borrow else (-1, 0.0)
+                if borrowed[0] >= 0:
+                    key = borrow
+                    sprite, slots = slots_of[key]
+                    ideal, ideal_semis = borrowed
+
+            # How far the bank's own choice for this note already is: the yardstick
+            # a substitute has to beat, not a fixed number.
+            ideal_shift = abs(roots[(sprite, ideal)] - note) if ideal >= 0 else 0.0
 
             def rank(slot: int) -> tuple:
                 holder = occupied.get((sprite, slot))
                 busy = holder is not None and holder[0] > tick
                 shift = abs(roots[(sprite, slot)] - note)
                 return (
-                    busy and holder[1] != note,      # cutting another note is worst
-                    shift > PITCH_LIMIT,             # Scratch would clamp this pitch
+                    shift > ideal_shift + MAX_MOVE,  # a wrong note, whoever is playing
+                    busy and holder[1] != note,      # cutting another note comes next
                     shift,
                     # A tie means two slots are the same distance from the note,
                     # which for a drum kit is two *different* drums at the same
@@ -478,7 +621,7 @@ def apply_bank(fl2: Fl2, bank: dict) -> None:
             # another: the slots *are* the instruments (kick, snare, hat), all of
             # them rooted at their own key, so moving a hit to a free slot would
             # play a different drum. Cutting a decaying hit is what a drum does.
-            slot = ideal if chan == 9 else min(slots, key=rank)
+            slot = ideal if percussion else min(slots, key=rank)
             holder = occupied.get((sprite, slot))
             if holder is not None and holder[0] > tick:
                 if holder[1] == note:
@@ -575,7 +718,7 @@ def read_song_meta(source, path: Path | None = None) -> dict:
     return {
         "title": title,
         "kilobytes": max(1, round(size / 1024)),
-        "lyrics": [[round(tick * scale), words] for tick, words in lyrics],
+        "lyrics": [[int(tick * scale + 0.5), words] for tick, words in lyrics],
     }
 
 
@@ -586,6 +729,25 @@ def lyric_lists(meta: dict) -> dict:
         "Song.LyricTick": [pair[0] for pair in lyrics],
         "Song.LyricText": [pair[1] for pair in lyrics],
     }
+
+
+def json_numbers(values) -> list:
+    """The list as JSON should hold it: a whole float is written as an integer.
+
+    `Player.EvSemis` is a pitch correction in semitones, and on a GM file almost
+    every value is a whole one -- `0.0` and `-1.0`. JSON spends three characters
+    on `0.0` and one on `0`, and these lists are two thirds of `project.json`:
+    the difference is tens of kilobytes per song, against a hard 5 MB limit, for
+    a value the VM reads as a number either way (`Cast.toNumber` does not care
+    which side of the decimal point it was written on).
+    """
+    out = []
+    for value in values:
+        if isinstance(value, float) and value.is_integer():
+            out.append(int(value))
+        else:
+            out.append(value)
+    return out
 
 
 def write(fl2: Fl2, out: Path, prefix: str = "") -> dict:
@@ -614,7 +776,8 @@ def write(fl2: Fl2, out: Path, prefix: str = "") -> dict:
     lists.update(note_table(fl2))
     lists.update(lyric_lists(fl2.meta))
     for name, values in lists.items():
-        (out / f"{name}.jsa").write_text(json.dumps(values, separators=(",", ":")), encoding="utf-8")
+        (out / f"{name}.jsa").write_text(
+            json.dumps(json_numbers(values), separators=(",", ":")), encoding="utf-8")
     index = [fl2.ticks[i] for i in range(0, len(fl2.ticks), 512)]
     (out / "Player.EvIndex.jsa").write_text(json.dumps(index, separators=(",", ":")), encoding="utf-8")
     meta = dict(fl2.meta, events=len(fl2.ticks), names=sorted(lists))
