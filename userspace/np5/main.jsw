@@ -608,7 +608,9 @@ public Daw.mL = [];                // ... its length, in ticks
 public Daw.mK = [];                // ... its key
 public Daw.mC = [];                // ... and its channel
 public Daw.mkN = 0;                // how many are in those lists
-public Daw.mkMax = 3000;           // the cap, so a zoomed-out song still draws
+public Daw.mkMax = 20000;          // the DAW's own note limit, so every note of
+                                   // an accepted song is a mark -- the clip is
+                                   // the notes, not a sample of them
 public Daw.mkAt = -1;              // the view they were taken for
 public Daw.mkSpan = -1;
 public Daw.mkNote = -1;

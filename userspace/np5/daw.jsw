@@ -1110,8 +1110,13 @@ private void dawRect(ink, x0, y0, x1, y1) { // warp
 //
 // Two binary searches find the window in `Note.tick` (which is in start order),
 // and then the walk *steps by a stride* -- so the cost is the number of marks
-// drawn, not the number of notes skipped. A song of fifteen thousand notes and a
-// window of forty both cost the same: at most `mkMax` steps.
+// drawn, not the number of notes skipped. `mkMax` is the DAW's own note limit,
+// so a song it accepts is drawn whole: the stride is one and every note in the
+// window is a mark. It survives as the cap for a stream that somehow got past
+// the gate; it is not a sampler for ordinary songs. (It used to be 3,000,
+// which drew one note in six of the example song -- a clip that was not the
+// part. The whole 15,262-note song measured 17% more pen strokes and the same
+// frame rate as the sample did.)
 private void dawMarks() { // warp
     if (Daw.mkAt == Daw.viewAt && Daw.mkSpan == Daw.viewSpan && Daw.mkNote == Song.notes) {
         return;
@@ -1129,9 +1134,14 @@ private void dawMarks() { // warp
     }
     _dwV0 = Daw.viewAt;
     _dwV1 = Daw.viewAt + Daw.viewSpan;
-    // The first note at or after the window's left edge.
+    // The first note at or after the window's left edge. Both searches are over
+    // the half-open range 1 .. `Song.notes` + 1, so "no note at all" is one past
+    // the last -- and, the other way round, the last note itself is inside a
+    // window that ends at or after it. Searching 1 .. `Song.notes` could not tell
+    // "the last note" from "past it", and the final note of a song was the one
+    // bar the clip never drew.
     _dwLo = 1;
-    _dwHi = Song.notes;
+    _dwHi = Song.notes + 1;
     while (_dwLo < _dwHi) {
         _dwMid = Operators.math("floor", (_dwLo + _dwHi) / 2);
         if (Note.tick.get(_dwMid) + 0 < _dwV0) {
@@ -1143,7 +1153,7 @@ private void dawMarks() { // warp
     _dwGuard = _dwLo;
     // ... and the first one past its right edge.
     _dwLo = _dwGuard;
-    _dwHi = Song.notes;
+    _dwHi = Song.notes + 1;
     while (_dwLo < _dwHi) {
         _dwMid = Operators.math("floor", (_dwLo + _dwHi) / 2);
         if (Note.tick.get(_dwMid) + 0 <= _dwV1) {
@@ -1157,7 +1167,8 @@ private void dawMarks() { // warp
     // Taking it from the window was the first version and it shimmered -- every
     // pan changed which notes the stride landed on, so the picture boiled while
     // the pointer dragged. Fixed for the song, a note is either in the picture or
-    // not, edge to edge.
+    // not, edge to edge. With the cap at the DAW's note limit the stride is one
+    // for every song it accepts, so in practice this keeps the whole part.
     if (Daw.mkFor != Song.notes) {
         Daw.mkFor = Song.notes;
         Daw.mkStep = Operators.math("ceiling", Song.notes / Daw.mkMax);

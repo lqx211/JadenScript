@@ -1337,14 +1337,41 @@ class PlayerTests(unittest.TestCase):
         self.assertAlmostEqual(wide["Daw.viewSpan"], 128, delta=2,
                                msg=f"sixteen screens is an eighth of a bar a pixel: {wide}")
 
+    def test_the_clip_draws_every_note_of_a_song_it_accepts(self) -> None:
+        """A clip is the part, not a sample of it.
+
+        The mark table used to be capped at 3,000 bars for the whole song, so the
+        example song's 15,262 notes were drawn one in six -- a channel's clip was
+        a scatter of unrelated notes, and the one thing an arrange window is read
+        for, *which part is this*, was gone. The cap is now the DAW's own note
+        limit (20,000), so a song it accepts is drawn whole: the stride is one
+        and every note in the window is a mark. Drawing the whole example song
+        measured 17% more pen strokes and the same frame rate as the sample did,
+        which is why this is affordable.
+        """
+        events = []
+        for i in range(600):
+            events += [dict(note_on(48 + i % 24), tick=i * 4, len=3),
+                       dict(note_off(48 + i % 24), tick=i * 4 + 3)]
+        project = self._project("dawwhole", events, ticks=4096)
+
+        got = self._run(project, 2, 24, "--json", "--stage", "960x720",
+                        "--var", "Daw.on=1", "--var", "Set.view=2",
+                        "--vars", "Song.notes,Daw.mkStep,Daw.mkN,Daw.rows")["vars"]
+        self.assertEqual(got["Song.notes"], 600, got)
+        self.assertEqual(got["Daw.mkStep"], 1, f"no thinning at any song size: {got}")
+        self.assertEqual(got["Daw.mkN"], 600, f"every note is a mark: {got}")
+        self.assertEqual(got["Daw.rows"], 1, got)
+
     def test_the_picture_keeps_the_same_notes_when_the_window_moves(self) -> None:
         """Panning the pane must not re-pick which notes are in the picture.
 
-        The mark table is capped, so a song of fifteen thousand notes shows every
-        sixth of them. While that stride was taken from the *window*, every pan
-        changed how many notes the window held, the stride changed with it, and
-        the picture boiled -- the notes flickered as the pointer dragged. Taken
-        from the song, a note is either in the picture or not, edge to edge.
+        The mark table has a cap (the DAW's note limit, so it never bites in
+        practice); this run forces a small one to exercise the stride. While that
+        stride was taken from the *window*, every pan changed how many notes the
+        window held, the stride changed with it, and the picture boiled -- the
+        notes flickered as the pointer dragged. Taken from the song, a note is
+        either in the picture or not, edge to edge.
         """
         events = []
         for i in range(600):
