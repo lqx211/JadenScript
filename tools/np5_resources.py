@@ -450,6 +450,7 @@ class reader {{
         Cjk.of.clear();
         Cjk.len.clear();
         Cjk.run.clear();
+        Cjk.end = 0;
         Load.pos = 0;
         Load.resRead = 0;
         Load.resTotal = {core};
@@ -526,6 +527,7 @@ class reader {{
         Cjk.of.clear();
         Cjk.len.clear();
         Cjk.run.clear();
+        Cjk.end = 0;
         Load.resTotal = {cjk_bytes};
         Load.resRead = 0;
         Load.pos = ({cjk_offset} % Load.resCap) * 8;

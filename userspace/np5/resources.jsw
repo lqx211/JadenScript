@@ -846,6 +846,7 @@ class reader {
         Cjk.of.clear();
         Cjk.len.clear();
         Cjk.run.clear();
+        Cjk.end = 0;
         Load.pos = 0;
         Load.resRead = 0;
         Load.resTotal = 557468;
@@ -922,6 +923,7 @@ class reader {
         Cjk.of.clear();
         Cjk.len.clear();
         Cjk.run.clear();
+        Cjk.end = 0;
         Load.resTotal = 2366555;
         Load.resRead = 0;
         Load.pos = (557468 % Load.resCap) * 8;
