@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """Move NotePlayer's large tables out of project.json and into PNG costumes.
 
-The shipped project is at 5,000,000 bytes of `project.json`; the CJK run table
-and the baked song's event columns are most of the remaining state. They do not
-have to be *lists* at rest: a 478 x 318 inset in a 480 x 360 RGBA costume holds
-19,000 bytes, and Scratch counts a costume against the 10 MB asset limit, not
-the 5 MB JSON limit. The top 40 rows are transparent: the loading text is pen
-strokes, and the pen layer is behind every sprite, so the bitmap has to leave a
-hole for it.
+The shipped project is at 5,000,000 bytes of `project.json`; the baked song's
+event columns and the 8x Chinese fallback are most of the remaining state. They
+do not have to be *lists* at rest: a 478 x 318 inset in a 480 x 360 RGBA costume
+holds 19,000 bytes, and Scratch counts a costume against the 10 MB asset limit,
+not the 5 MB JSON limit. The top 40 rows are transparent: the loading text is
+pen strokes, and the pen layer is behind every sprite, so the bitmap has to
+leave a hole for it.
 
-The price is read time. `touching color?` is one query per bit, so this is a
-one-time cost at the first green flag, with a progress screen. The debug build
-keeps the plain `.jsa` imports and skips the loader; the release build is made
-from a copy whose imports are removed, so only the release pays it.
+The song tables are read at the first green flag. The Chinese fallback is last
+in the same stream and is read only when `Set.lang` becomes 1, so a reader who
+never chooses Chinese never pays its 2.4 MB scan. A 480 x 360 stage shows the
+progress in variable monitors; a 640 x 480 one draws it on the pen layer.
+
+The price is read time. `touching color?` is one query per bit, so the song
+tables cost a scan at the first green flag and the Chinese fallback costs
+another only when Chinese is chosen, each with a progress screen. The debug
+build keeps the plain `.jsa` imports and skips the loader; the release build is
+made from a copy whose imports are removed, so only the release pays it.
 
     python3 tools/np5_resources.py generate
     python3 tools/np5_resources.py release-src --out build/np5-release-src
@@ -32,6 +38,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bmp_pack  # noqa: E402
+import font_bake_cjk  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 NP5 = ROOT / "userspace" / "np5"
@@ -47,7 +54,6 @@ RAW = ROOT / "build" / "np5-resource.bin"
 # kind 0 = big-endian integer, 1 = two-byte length + ASCII bytes.
 # `target` is the branch in `addValue` / `addText` in the generated reader.
 TABLES = [
-    (1,  "assets/lists/Cjk.runs.jsa",   1, 1, 0, 1,   "CJK fallback"),
     (2,  "song/Player.EvTick.jsa",      0, 2, 0, 1,   "event ticks"),
     (3,  "song/Player.EvA.jsa",         0, 2, 1, 2,   "event data A"),
     (4,  "song/Player.EvB.jsa",         0, 1, 0, 1,   "event data B"),
@@ -66,6 +72,9 @@ TABLES = [
     (17, "song/Note.trk.jsa",           0, 1, 0, 1,   "note tracks"),
     (18, "song/Song.LyricText.jsa",     1, 1, 0, 1,   "lyric words"),
     (19, "song/Song.LyricTick.jsa",     0, 2, 0, 1,   "lyric ticks"),
+    # Last: the song tables are read at the first green flag, the Chinese
+    # fallback only when the reader chooses Chinese.
+    (1,  "assets/lists/Cjk.runs.8x.jsa", 1, 1, 0, 1,  "CJK fallback"),
 ]
 
 
@@ -90,8 +99,15 @@ def build_stream() -> tuple[bytes, list[dict]]:
             for v in data:
                 out.extend(encode_int(v, width, signed, scale))
         else:
-            for s in data:
-                raw = str(s).encode("ascii")
+            for item in data:
+                text = str(item)
+                if target == 1:
+                    # The 8x fallback is packed in the 128-symbol alphabet,
+                    # which is not all ASCII. Store the alphabet index instead;
+                    # the JSW reader maps it back through `Cjk.val`.
+                    raw = bytes(font_bake_cjk.ALPHABET.index(ch) for ch in text)
+                else:
+                    raw = text.encode("ascii")
                 out.extend(struct.pack(">H", len(raw)))
                 out.extend(raw)
         plan.append({
@@ -180,6 +196,13 @@ public Load.line2 = "";
 // monitor Stage.Load.line1 large at 10,10 460x40 hidden
 // monitor Stage.Load.line2 large at 10,55 460x70 hidden
 """)
+    if "public Load.cjkLoaded" not in text:
+        marker = "public Load.resLazy = 0;\n"
+        if marker not in text:
+            raise SystemExit("main.jsw: resLazy marker not found")
+        text = text.replace(marker, marker +
+            "public Load.cjkLoaded = 0;          // the Chinese fallback has been read\n"
+            "public Load.cjkLoading = 0;         // 1 while the fallback scan is running\n")
     if 'include "resources.jsw"' not in text:
         marker = 'include "loader.jsw"\n'
         if marker not in text:
@@ -189,6 +212,14 @@ public Load.line2 = "";
 
 
 def write_jsw(plan: list[dict], total: int, chunks: int) -> None:
+    cjk = plan[-1]
+    if cjk["target"] != 1:
+        raise SystemExit("write_jsw: the CJK table must be last")
+    core = cjk["offset"]
+    cjk_offset = cjk["offset"]
+    cjk_bytes = cjk["bytes"]
+    cjk_tab = len(plan)
+
     def arr(field: str) -> str:
         return "[" + ", ".join(str(p[field]) for p in plan) + "]"
 
@@ -222,20 +253,26 @@ def write_jsw(plan: list[dict], total: int, chunks: int) -> None:
     clears = "\n".join(f"        {list_var(p['target'])}.clear();" for p in plan)
     jsw = f"""// Generated by tools/np5_resources.py -- do not edit.
 //
-// {total:,} bytes of the CJK run table and the baked song's event columns,
-// carried in {chunks} bit-per-pixel costumes. `Load.resLazy` is 1 only in
-// the release source; the debug build keeps the plain lists and skips this.
+// {total:,} bytes of the baked song's event columns and the 8x CJK fallback,
+// carried in {chunks} bit-per-pixel costumes. The song is read at the first
+// green flag; the Chinese fallback is last and is read only when `Set.lang`
+// becomes 1. `Load.resLazy` is 1 only in the release source.
 public Load.resTotal = {total};
 public Load.resChunks = {chunks};
 public Load.resCap = {CAP};
 public Load.resCols = {COLS};
 public Load.resRows = {ROWS};
 public Load.resEvents = {next(p['count'] for p in plan if p['target'] == 2)};
+public Load.resCore = {core};
+public Load.resCjkOffset = {cjk_offset};
+public Load.resCjkBytes = {cjk_bytes};
+public Load.resCjkTab = {cjk_tab};
 
 resource: name="resource", x=0, y=0, size=100, direction=90, show=0, costume=1, volume=100, layer=1, rotation="all", draggable=0;
 class resource {{
 {imports}
     private _shown;
+    private _cjkon;
 
     private void showChunk(n) {{
 {branches}
@@ -247,50 +284,80 @@ class resource {{
             Load.resources = 2;
             return;
         }}
-        if (Load.resLoaded == 1) {{
-            // The lists survive a green flag; only a project reload starts
-            // empty. Re-reading the costumes on every flag would replace a
-            // pasted song with the built-in one.
+        if (Load.cjkLoaded == 0) {{
+            Load.cjkLoading = 0;
+        }}
+        if (Load.resLoaded == 0) {{
+            Load.resources = 0;
+            Load.chunk = 1;
+            Load.chunkShown = 0;
+            while (Screen.measured == 0) {{
+                Control.wait(0);
+            }}
+            Load.screen = 0;
+            if (Screen.w >= 640 && Screen.h >= 480) {{
+                Load.screen = 1;
+            }}
+            Load.line1 = "Unpacking resources";
+            Load.line2 = "Loading Example MIDI file - 0%";
+            if (Load.screen == 0) {{
+                Variables.showVariable(Load.line1);
+                Variables.showVariable(Load.line2);
+            }}
+            Looks.show();
+            _shown = 0;
+            showChunk(1);
+            _shown = 1;
+            Load.chunkShown = 1;
+            Control.broadcast("resScan");
+            while (Load.resources == 0) {{
+                if (Load.chunk <= Load.resChunks && Load.chunk != _shown) {{
+                    showChunk(Load.chunk);
+                    _shown = Load.chunk;
+                    Load.chunkShown = _shown;
+                }}
+                Control.wait(0);
+            }}
+            Looks.hide();
+            if (Load.screen == 0) {{
+                Variables.hideVariable(Load.line1);
+                Variables.hideVariable(Load.line2);
+            }}
+            Load.resLoaded = 1;
             Load.resources = 2;
-            return;
+        }} else {{
+            Load.resources = 2;
         }}
-        Load.resources = 0;
-        Load.chunk = 1;
-        Load.chunkShown = 0;
-        while (Screen.measured == 0) {{
-            Control.wait(0);
-        }}
-        Load.screen = 0;
-        if (Screen.w >= 640 && Screen.h >= 480) {{
-            Load.screen = 1;
-        }}
-        Load.line1 = "Unpacking resources";
-        Load.line2 = "Loading Example MIDI file - 0%";
-        if (Load.screen == 0) {{
-            Variables.showVariable(Load.line1);
-            Variables.showVariable(Load.line2);
-        }}
-        Looks.show();
-        _shown = 0;
-        showChunk(1);
-        _shown = 1;
-        Load.chunkShown = 1;
-        Control.broadcast("resScan");
-        while (Load.resources == 0) {{
-            if (Load.chunk <= Load.resChunks && Load.chunk != _shown) {{
-                showChunk(Load.chunk);
-                _shown = Load.chunk;
+        // The Chinese fallback is last in the stream and is only walked when
+        // the reader has chosen Chinese. The watch is what makes that one
+        // decision, on the green flag or on the language page, the only trigger.
+        _cjkon = 0;
+        while (1) {{
+            if (Set.lang == 1 && Load.cjkLoaded == 0 && Load.cjkLoading == 0
+                && Load.resLoaded == 1) {{
+                Load.cjkLoading = 1;
+                Control.broadcast("resCjk");
+            }}
+            if (Load.cjkLoading == 1) {{
+                if (_cjkon == 0) {{
+                    Looks.show();
+                    _cjkon = 1;
+                    Variables.showVariable(Load.line1);
+                    Variables.showVariable(Load.line2);
+                }}
+                if (Load.chunk <= Load.resChunks && Load.chunk != _shown) {{
+                    showChunk(Load.chunk);
+                    _shown = Load.chunk;
+                }}
                 Load.chunkShown = _shown;
+            }} elif (_cjkon == 1) {{
+                Looks.hide();
+                Variables.hideVariable(Load.line1);
+                Variables.hideVariable(Load.line2);
+                _cjkon = 0;
             }}
             Control.wait(0);
         }}
-        Looks.hide();
-        if (Load.screen == 0) {{
-            Variables.hideVariable(Load.line1);
-            Variables.hideVariable(Load.line2);
-        }}
-        Load.resLoaded = 1;
-        Load.resources = 2;
     }}
 }}
 
@@ -342,7 +409,11 @@ class reader {{
     }}
 
     private void progress() {{
-        Load.line2 = f"Loading Example MIDI file - {{resName.get(_rTab)}} {{Operators.round(Load.resRead * 100 / Load.resTotal)}}%";
+        if (Load.cjkLoading == 1) {{
+            Load.line2 = f"Loading Chinese font - {{Operators.round(Load.resRead * 100 / Load.resTotal)}}%";
+        }} else {{
+            Load.line2 = f"Loading Example MIDI file - {{resName.get(_rTab)}} {{Operators.round(Load.resRead * 100 / Load.resTotal)}}%";
+        }}
     }}
 
     private void readByte() {{
@@ -381,10 +452,13 @@ class reader {{
         Cjk.run.clear();
         Load.pos = 0;
         Load.resRead = 0;
+        Load.resTotal = {core};
+        Load.chunk = 1;
+        Load.chunkShown = 0;
         _rLast = 0;
         _rValues = 0;
         _rTab = 1;
-        while (_rTab <= {len(plan)}) {{
+        while (_rTab < {cjk_tab}) {{
             _rKind = resKind.get(_rTab);
             _rWidth = resWidth.get(_rTab);
             _rCount = resCount.get(_rTab);
@@ -444,6 +518,62 @@ class reader {{
         }}
         Load.resources = 1;
     }}
+
+    metadata resCjk pos 0,0;
+    public void resCjk() {{ // hook: broadcast resCjk
+        Looks.hide();
+        Cjk.runs.clear();
+        Cjk.of.clear();
+        Cjk.len.clear();
+        Cjk.run.clear();
+        Load.resTotal = {cjk_bytes};
+        Load.resRead = 0;
+        Load.pos = ({cjk_offset} % Load.resCap) * 8;
+        Load.chunk = Operators.math("floor", {cjk_offset} / Load.resCap) + 1;
+        Load.chunkShown = 0;
+        Load.line1 = "Loading Chinese font";
+        Load.line2 = "Loading Chinese font - 0%";
+        while (Load.chunkShown != Load.chunk) {{
+            Control.wait(0);
+        }}
+        _rLast = 0;
+        _rValues = 0;
+        _rTab = {cjk_tab};
+        _rKind = resKind.get(_rTab);
+        _rWidth = resWidth.get(_rTab);
+        _rCount = resCount.get(_rTab);
+        _rTarget = resTarget.get(_rTab);
+        _rSigned = resSigned.get(_rTab);
+        _rScale = resScale.get(_rTab);
+        _rI = 0;
+        while (_rI < _rCount) {{
+            readByte();
+            _rN = _rCh * 256;
+            readByte();
+            _rN += _rCh;
+            _rS = "";
+            _rK = 0;
+            while (_rK < _rN) {{
+                readByte();
+                _rCh = Cjk.val.get(_rCh + 1);
+                _rS = join(_rS, _rCh);
+                _rK += 1;
+            }}
+            addText(_rTarget, _rS);
+            _rI += 1;
+            _rValues += 1;
+            if (_rValues % 256 == 0) {{
+                if (Sensing.timer() - _rLast >= 0.5) {{
+                    progress();
+                    Control.wait(0);
+                    _rLast = Sensing.timer();
+                }}
+            }}
+        }}
+        progress();
+        Load.cjkLoading = 0;
+        Load.cjkLoaded = 1;
+    }}
 }}
 """
     (NP5 / "resources.jsw").write_text(jsw, encoding="utf-8")
@@ -473,6 +603,10 @@ def release_src(out: Path) -> None:
         (out / name).symlink_to(src / name, target_is_directory=True)
     # The release copy is where the lists start empty; the resource sprite then
     # reads them from the costumes. The debug source keeps its imports.
+    # The release's fallback is the 8x bake; the debug source keeps the
+    # 13-pixel one so its test projects stay small.
+    (out / "cjk.tables.jsw").write_text(
+        (NP5 / "cjk.tables.8x.jsw").read_text(encoding="utf-8"), encoding="utf-8")
     main = (out / "main.jsw").read_text(encoding="utf-8")
     main = main.replace("public Load.resLazy = 0;", "public Load.resLazy = 1;")
     (out / "main.jsw").write_text(main, encoding="utf-8")

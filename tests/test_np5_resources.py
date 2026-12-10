@@ -27,6 +27,8 @@ class ResourceTests(unittest.TestCase):
 
     def test_the_committed_manifest_is_the_one_the_source_makes(self) -> None:
         self.assertEqual(self.plan, self.manifest["tables"])
+        self.assertEqual(np5_resources.values("assets/lists/Cjk.val.jsa"),
+                         list(np5_resources.font_bake_cjk.ALPHABET))
 
     def test_every_table_decodes_to_its_source_list(self) -> None:
         for table in self.manifest["tables"]:
@@ -50,8 +52,13 @@ class ResourceTests(unittest.TestCase):
             else:
                 length = int.from_bytes(self.stream[off:off + 2], "big")
                 off += 2
-                out.append(self.stream[off:off + length].decode("ascii"))
+                raw = self.stream[off:off + length]
                 off += length
+                if table["list"] == "Cjk.runs":
+                    out.append("".join(
+                        np5_resources.font_bake_cjk.ALPHABET[b] for b in raw))
+                else:
+                    out.append(raw.decode("ascii"))
         return out
 
     def test_the_chunks_hold_the_stream_bit_for_bit(self) -> None:

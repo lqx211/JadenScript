@@ -929,6 +929,8 @@ public Load.trackPri = [];         // tracks -> 1 when it is a line
 // The release source has no imports: `resLazy` is 1, the reader walks the
 // chunk costumes, and only then does the menu or the picture appear.
 public Load.resLazy = 0;
+public Load.cjkLoaded = 0;          // the Chinese fallback has been read
+public Load.cjkLoading = 0;         // 1 while the fallback scan is running
 public Load.resLoaded = 0;          // survives a green flag; a reload starts 0
 public Load.resources = 0;          // 1 read, 2 screen cleared
 public Load.resRead = 0;            // bytes read, for the progress line

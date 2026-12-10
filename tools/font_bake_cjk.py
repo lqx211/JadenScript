@@ -13,16 +13,18 @@ problems, and this file is both:
     *drawing* is cheap and it is the *storage* that has to change.
 
 So each glyph here is one packed string: every run is three characters, one
-field each -- the x, the y and the length, six bits a field. Six bits is what a
-16- or 20-pixel face needs, and it costs no shifting at run time. The alphabet
-is chosen so Scratch's own comparison can read it: `item # of` matches
-case-insensitively, so no symbol may appear twice in either case -- uppercase
-only, digits, and the twenty-eight punctuation marks that are not `"` or `\\`.
+field each -- the x, the y and the length. The small faces use four, five or
+six bits a field from the first 64 symbols; the 8x fallback uses seven bits
+and all 128. The alphabet is chosen so Scratch's own comparison can read it:
+`item # of` matches case-insensitively, so no symbol may appear twice in
+either case -- uppercase, digits, punctuation and symbols that are not `"` or
+`\\`.
 A glyph is 90-120 characters instead of 450 bytes of JSON punctuation, and the
 engine unpacks a glyph *once* (`pteCjkRuns`) into the same triple list the Latin
 face uses -- so the drawing code is one path, not two.
 
     python3 tools/font_bake_cjk.py --font ~/chinese_mw.ttf --size 16
+    python3 tools/font_bake_cjk.py --font ~/chinese_mw.ttf --size 104 --ui-size 24
 
 **Eight times the size, then down.** The face is drawn at `size * 8` and scaled
 back with Lanczos before it is cut into runs, which is what the Latin page face
@@ -62,7 +64,12 @@ L1_HI = range(0xB0, 0xD8)
 #: read "a" and "A" as the same cell. `"` and `\` are left out: they are the two
 #: characters a JSON string has to escape, and an escape per run is the third
 #: character this packing just saved.
-ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&()*+,-./:;<=>?@[]^_{|}~"
+# 128 symbols: the 64 ASCII ones the small faces fit in, then 64 symbols
+# that are neither letters nor digits (Scratch's `item # of` compares
+# case-blind, so a case pair would be one entry) for the 7-bit face.
+ALPHABET = ("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&()*+,-./:;<=>?@[]^_{|}~"
+            "¡¢£¤¥¦§¨©«¬®¯°±²³´¶·¸¹»¼½¾¿×÷"
+            "∀∂∃∅∆∇∈∉∋∏∑−∗√∝∞∠∧∨∩∪∫∴∼≃≠≡≤≥⊂⊃⊄⊅⊆⊇")
 KANA = "".join(chr(c) for c in range(0x3041, 0x3097)) + "".join(
     chr(c) for c in range(0x30A1, 0x30FB))
 PUNCT = "，。！？、：；“”‘’（）《》【】…—·「」『』～"
@@ -144,10 +151,11 @@ def bake(font_path: Path, size: int, chars: str, out: Path, family: str,
         if not runs:
             continue                       # a hole the face does not have
         for (x, y, length) in runs:
-            if x > 63 or y > 63 or length > 63:
+            if x >= len(ALPHABET) or y >= len(ALPHABET) or length >= len(ALPHABET):
                 raise SystemExit(
-                    f"{ch!r} needs more than six bits a field at {size} px: "
-                    f"bake smaller, or teach the engine a wider run")
+                    f"{ch!r} needs more than {len(ALPHABET).bit_length() - 1} "
+                    f"bits a field at {size} px: bake smaller, or teach the "
+                    "engine a wider run")
         packed[ch] = "".join(ALPHABET[x] + ALPHABET[y] + ALPHABET[length]
                              for (x, y, length) in runs)
         widths[ch] = round((face.getlength(ch) or size) * 4) / 4
@@ -158,26 +166,19 @@ def bake(font_path: Path, size: int, chars: str, out: Path, family: str,
     # against 5 x 6) where the wide form needs six. A fifth of the table back, and
     # the decoder pays two multiplies for it. A face whose runs are wider than 31
     # (a 32-pixel bake of a dense glyph is) keeps the six-bit form.
-    bits = 5
     top = 0
     for ch in ordered:
         s_ = packed[ch]
         for k in range(0, len(s_) - 2, 3):
-            field = max(ALPHABET.index(s_[k]), ALPHABET.index(s_[k + 1]),
-                        ALPHABET.index(s_[k + 2]))
-            top = max(top, field)
-            if field > 31:
-                bits = 6
-                break
-        if bits == 6:
-            break
+            top = max(top, ALPHABET.index(s_[k]), ALPHABET.index(s_[k + 1]),
+                      ALPHABET.index(s_[k + 2]))
     # **Four bits beats five** on a face small enough for it. At fourteen pixels
     # every field of a run is under 16, so a pair is twenty-four bits -- four
     # symbols, not five -- and the table loses another fifth. The engine reads the
-    # width from `Cjk.bits`, so the two forms sit in the same file and the decoder
-    # is a branch, not a rewrite.
-    if bits == 5 and top <= 15:
-        bits = 4
+    # width from `Cjk.bits`, so the forms sit in the same file and the decoder is
+    # a branch, not a rewrite. A face baked eight times the size it is drawn has
+    # fields past 63 and takes the seven-bit wide form.
+    bits = 4 if top <= 15 else 5 if top <= 31 else 6 if top <= 63 else 7
     out.mkdir(parents=True, exist_ok=True)
     # The alphabet the packed runs are written in, once for both faces.
     (out / "Cjk.val.jsa").write_text(
@@ -207,7 +208,8 @@ def pack_runs(wide: str, bits: int) -> str:
 
     A run is `x, y, length`, each five bits at this size, so a pair is thirty bits
     and five six-bit symbols hold exactly thirty. The remainder of an odd run is
-    written in the wide form and the decoder takes it as the last group.
+    written in the wide form and the decoder takes it as the last group. Bits 6
+    and 7 also use the wide form: three symbols a run, one field each.
     """
     if bits == 4:
         out: list[str] = []

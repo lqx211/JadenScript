@@ -341,26 +341,19 @@ private void pteGlyph() { // warp
 // frame. `Cjk.chars` is baked in code-point order and Scratch's `<` compares
 // strings by code unit, so the search is the ordinary one.
 private void pteCjk() { // warp
-    // The interface's own characters are a *second* face of the same glyphs,
-    // baked four times as fine, and they are asked for first: the menus, the
-    // labels and the DAW are what a reader looks at, and they are the three
-    // hundred characters the interface is written in. A title -- which is data,
-    // and may be any of four thousand characters -- falls through to the
-    // 16-pixel face, which is small enough to fit in project.json.
-    pteFind(Cjk.chars, Cjk.n, 0);
-    if (_ptC == 0 && Ui.n > 0) {
-        pteFind(Ui.chars, Ui.n, Cjk.n);
-        // ... but only when this call site is big enough for that face's detail
-        // to survive. A bitmap baked at 40 pixels drawn at twelve has three rows
-        // of its own per screen pixel, and the *gaps* between strokes -- two
-        // pixels of a 40-pixel glyph -- are a fifth of a pixel: they vanish, and
-        // 音 becomes a stack of bars. Past about 3:1 the coarse face is the
-        // sharper of the two, which is the whole reason there are two: a menu
-        // item (an em of eighteen) gets the fine one, a strip's volume label
-        // (twelve) gets the coarse one.
-        if (_ptC > Cjk.n && Ui.px > _ptEm * 3) {
-            pteFind(Cjk.chars, Cjk.n, 0);
+    // The interface's own characters are a second face of the same glyphs,
+    // baked at 24 px and always in project.json. It is what makes the language
+    // page -- the one place that has to show Chinese before the reader has
+    // chosen Chinese -- legible while the lazy fallback is still empty. Once
+    // the fallback has arrived it answers for every character; the 8x face is
+    // the quality the title and the menu get afterwards.
+    if (Cjk.runs.length() > 0) {
+        pteFind(Cjk.chars, Cjk.n, 0);
+        if (_ptC == 0 && Ui.n > 0) {
+            pteFind(Ui.chars, Ui.n, Cjk.n);
         }
+    } elif (Ui.n > 0) {
+        pteFind(Ui.chars, Ui.n, Cjk.n);
     }
 }
 
@@ -544,18 +537,18 @@ private void pteCjkRuns() { // warp
     Pen.setPenSize(_ptSc);
 }
 
-// One digit of a packed run, as a number, into `_ptN`. The sixty-four symbols of
+// One symbol of a packed run, as a number, into `_ptN`. The 128 symbols of
 // `Cjk.val`, in the order `indexOf` finds them: a list is searched case-blind,
-// so the alphabet is uppercase only and no two of its members differ by case
-// alone -- otherwise "A" and "a" would land on the same cell and a run would
-// decode to the wrong shape.
+// so the alphabet has no two members that differ by case alone. The small
+// faces use the first 64 (four, five or six bits a field); the 8x fallback
+// uses all 128 and seven bits a field.
 private void pteB64(ch) { // warp
     _ptN = Cjk.val.indexOf(ch) - 1;
     if (_ptN < 0) {
         _ptN = 0;
     }
-    if (_ptN > 63) {
-        _ptN = 63;
+    if (_ptN > 127) {
+        _ptN = 127;
     }
 }
 
