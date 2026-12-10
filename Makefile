@@ -1,6 +1,6 @@
 PY ?= python3
 
-.PHONY: help install uninstall test hello demo assets rules sample npdemo np5 np5-assets np5-release np5-upload np5-size np5-bank np5-piano np5-song np5-voices np5-meta serve i386-boot i386-memz np5-font np5-credit np5-hex np5-probe np5-msbasic np5-lx5 np-scratch scratch-audit scratch-slim decompile roundtrip grammar vscode-data check vscode-ext nvim-syntax nvim-check anim3d anim3d-show anim3d-embed tmreal rv64 rv64-oracle rv64-disk rv64-bios rv64-timer rv64-font rv64-glyph rv64-cprobe rv64-smode rv64-opensbi rv64-opensbi-sb3 rv64-opensbi-boot pen-dot pen-map clean
+.PHONY: help install uninstall test hello demo assets rules sample npdemo np5 np5-assets np5-debug np5-release np5-upload np5-size np5-bank np5-piano np5-song np5-voices np5-meta serve i386-boot i386-memz np5-font np5-credit np5-hex np5-probe np5-msbasic np5-lx5 np-scratch scratch-audit scratch-slim decompile roundtrip grammar vscode-data check vscode-ext nvim-syntax nvim-check anim3d anim3d-show anim3d-embed tmreal rv64 rv64-oracle rv64-disk rv64-bios rv64-timer rv64-font rv64-glyph rv64-cprobe rv64-smode rv64-opensbi rv64-opensbi-sb3 rv64-opensbi-boot pen-dot pen-map clean
 
 # TurboWarp loads a build with
 #   https://turbowarp.org/?project_url=http://localhost:8000/build/<x>/<x>.sb3
@@ -24,7 +24,8 @@ help:
 	@echo "make np5-piano- opt in to the 3D keyboard example's quieter piano"
 	@echo "make np5-font - decode the rv64 console font into pen strokes"
 	@echo "make np5-credit - report the credit costume (see tools/credit_image.py)"
-	@echo "make np5      - build the NotePlayer V5 project (bank + song)"
+	@echo "make np5      - build the NotePlayer V5 project (bank + song, lazy resources)"
+	@echo "make np5-debug - the same project with the .jsa lists inline"
 	@echo "make np5-release - the same project with every name renamed, for build/"
 	@echo "make np5-upload  - np5-release as scratch.mit.edu takes it: minified + mp3"
 	@echo "make np5-msbasic - the private edition: MS_Basic.sf2 behind NP5 (MS_PROGRAMS=…)"
@@ -235,7 +236,14 @@ np5-assets:
 	$(PY) tools/np5_resources.py generate
 
 np5: np5-assets
-	$(PY) -m jswc build userspace/np5/main.jsw -o build/np5.sb3
+	$(PY) tools/np5_resources.py release-src --out build/np5-release-src
+	$(PY) -m jswc build $(NP5_LAZY_SRC) -o build/np5.sb3
+
+# The direct-import source: every `.jsa` list is in project.json, so it opens
+# instantly and the resource sprite returns at once. The tests build from this
+# source; `make np5` is the lazy project a reader should open.
+np5-debug: np5-assets
+	$(PY) -m jswc build userspace/np5/main.jsw -o build/np5-debug.sb3
 
 # The special edition: the same player with a real sound font behind it. A
 # Scratch project decodes every sound before the first note, so a font this size
