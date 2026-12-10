@@ -155,7 +155,7 @@ class PlayerTests(unittest.TestCase):
 
     def _project(self, name: str, events: list[dict], tempo: float = TEMPO,
                  title: str = "test", lyrics: list[tuple[int, str]] | None = None,
-                 ticks: int = 512) -> Path:
+                 ticks: int = 512, empty_cjk: bool = False) -> Path:
         """A copy of the player with `events` as its song."""
         work = self.dir / name
         if work.exists():
@@ -172,6 +172,8 @@ class PlayerTests(unittest.TestCase):
         shutil.copytree(NP5 / "assets", work / "assets")
         shutil.copytree(fixture_bank(), work / "bank")
         write_song(work / "song", events, tempo, title, lyrics, ticks)
+        if empty_cjk:
+            (work / "assets" / "lists" / "Cjk.runs.jsa").write_text("[]")
         # doObfuscation would hide the names the probe reads
         source = (NP5 / "main.jsw").read_text().replace("#enable_feature<doObfuscation>;", "")
         (work / "main.jsw").write_text(source)
@@ -1249,6 +1251,23 @@ class PlayerTests(unittest.TestCase):
         # ... and back, wrapping: `prepare` puts the channel back to the first
         # part that plays, so the step before 1 is 16, not 0.
         self.assertEqual(keyed("p", 1)["Daw.evCh"], 16, "`P` walks back, and wraps")
+
+    def test_the_language_page_can_show_chinese_before_the_lazy_fallback(self) -> None:
+        """The 24 px UI face is what the language page has before Cjk.runs loads.
+
+        The lazy fallback is deliberately not read until the reader chooses
+        Chinese, but the language page is where they choose it. The UI face is
+        inline and always present; this walks the settings page with an empty
+        fallback and requires that face to decode, not the 8x one.
+        """
+        events = [dict(note_on(60), tick=0), dict(note_off(60), tick=8)]
+        project = self._project("ui-face", events, ticks=64, empty_cjk=True)
+        got = self._run(project, 4, 30, "--var", "Set.lang=1", "--var", "Set.open=1",
+                        "--vars", "Cjk.end,Cjk.runs")["vars"]
+        self.assertGreater(got["Cjk.end"], 0,
+                           f"the UI face never decoded: {got}")
+        self.assertEqual(got["Cjk.runs"], [],
+                         "the settings page must not need the lazy fallback")
 
     def test_the_settings_page_is_written_in_chinese_too(self) -> None:
         """Every page is, not just the menu: the cell terminal falls back.
