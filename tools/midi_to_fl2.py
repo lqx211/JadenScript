@@ -874,6 +874,10 @@ def cmd_convert(args) -> int:
     fl2 = expand(messages, args.ticks_per_beat, ppq, args.hue, args.thin,
                  args.voices, args.sustain)
     fl2.meta.update(read_song_meta(midi, midi))
+    if args.title:
+        # The name the file carries is often the download's, not the song's: a
+        # title is a thing a reader knows and a file sometimes does not.
+        fl2.meta["title"] = args.title
     if args.bank:
         apply_bank(fl2, load_bank(Path(args.bank).expanduser()))
     out = Path(args.out)
@@ -1023,6 +1027,8 @@ def main(argv: list[str] | None = None) -> int:
     conv.add_argument("--bank", default=None, help="bank.json, to resolve samples now")
     conv.add_argument("--ticks-per-beat", type=int, default=TICKS_PER_BEAT)
     conv.add_argument("--prefix", default="", help="path prefix for the imports, from the including file")
+    conv.add_argument("--title", default=None,
+                      help="the name the player shows, when the file's own is not it")
     conv.set_defaults(func=cmd_convert)
 
     real = sub.add_parser("reallocate", help="re-voice a baked song against a bank")

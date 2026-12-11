@@ -2250,11 +2250,11 @@ class PlayerTests(unittest.TestCase):
         which is exactly what happened once here. So the six lines `hudText`
         drew are recorded as it draws them and read back:
 
-            00:02.91/04:46.49 Tick:84/8251 BPM:108
+            00:02.56/04:13.66 Tick:84/8320 BPM:123
             FPS:30 NPS:12 Polyphony:8
-            Notes:151/15262
+            Notes:151/15497
             POS    bar beat div tick
-            MIDI "title" (125 KB)
+            MIDI "title" (134 KB)
             -> the lyric
 
         The block used to be asserted on the pixels instead, by matching glyph
