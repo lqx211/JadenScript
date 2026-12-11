@@ -34,8 +34,8 @@ only where two strokes cross and comes out as dashed fragments; at 8x the
 strokes are solid, the average is a real pixel, and the result is the shape the
 face meant.
 
-What one em of the baked face *measures* is not decided here: `Cjk.em`,
-`Cjk.min` and `Cjk.pen` live in `pte.inc.jsw` beside the Latin face's `Pte.em`,
+What one em of the baked face *measures* is not decided here: `Cjk.em`
+and `Cjk.pen` live in `pte.inc.jsw` beside the Latin face's `Pte.em`,
 because they are decisions about the page (how a Han character sits next to a
 Latin capital) and not about the bitmap.
 

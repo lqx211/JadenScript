@@ -27,7 +27,7 @@
 include "pte.tables.jsw";
 include "cjk.tables.jsw";
 
-// The Chinese face's own three numbers, in stage pixels.
+// The Chinese face's own two numbers, in stage pixels.
 //
 // `Cjk.em` is what one em of Chinese measures when the caller asks for an em of
 // Latin: 13 to `Pte.em`'s 11, a fifth larger, because a Han character is ink from
@@ -35,19 +35,17 @@ include "cjk.tables.jsw";
 // ascender to a baseline -- at the same em a Chinese line reads as a footnote to
 // the English beside it.
 //
-// `Cjk.min` is the floor. A page's hint is drawn at 0.7 ems -- seven pixels --
-// and seven pixels of Chinese is a smudge: the strokes are one pixel each and
-// there are fifteen of them, so below about twelve the character is a mark that
-// stands for a word rather than a word. Everything a small call site asks for
-// below this is drawn at this, and the layout gives it the room (`pteWidth` is
-// the same em, so a chip grows with its label).
+// There is no size floor. A floor was tried -- twelve stage pixels -- and it drew
+// a small call site's Chinese twice the height of the Latin on the same line: a
+// 0.5 em header came out as 音量 on stilts over "96", which is a banner, not a
+// label. A small request now draws small, and stays legible because `pteCjk`
+// sends it to the 24-pixel interface face instead of the 104-pixel fallback.
 //
 // `Cjk.pen` is the stroke width, in baked pixels of the glyph's own grid. One
 // pixel is what the bitmap is; a little over closes the half-pixel gap between
 // two rows that must touch, and much over turns 言's five horizontals into one
 // bar.
 public Cjk.em = 13;
-public Cjk.min = 12;
 public Cjk.pen = 1.15;
 public Pte.w = 0;                  // width of the last string, in screen pixels
 public Pte.text = "";              // `pageCut`'s result
@@ -110,14 +108,9 @@ private void pteFaceScale(px) { // warp
         _ptFacePx = 1;
     }
     _ptScC = _ptEm / _ptFacePx;
-    // The floor is a *legible* em, not a whole baked pixel: twelve pixels of a
-    // sixteen-pixel face is a character twice the height of the Latin capitals
-    // beside it, which reads as a banner rather than as a word. The floor is what
-    // keeps a small call site from turning Chinese into a grey smudge -- below
-    // about twelve stage pixels a Han character is a mark, not a character.
-    if (_ptScC * _ptFacePx < Cjk.min) {
-        _ptScC = Cjk.min / _ptFacePx;
-    }
+    // No floor: the glyph is drawn at exactly the em the caller asked for, so
+    // a Han character and the Latin capitals beside it are one size. (A floor
+    // is what put 音量 twice the height of "96" on the same header line.)
     // A bitmap grown by a fraction grows *unevenly*: 1.46 pixels a row is a
     // row, a row and a half, a row. Grown by half a pixel a row the pattern at
     // least repeats. Shrunk, no snapping: 0.7 pixels a row merging into one is a
@@ -341,13 +334,22 @@ private void pteGlyph() { // warp
 // frame. `Cjk.chars` is baked in code-point order and Scratch's `<` compares
 // strings by code unit, so the search is the ordinary one.
 private void pteCjk() { // warp
-    // The interface's own characters are a second face of the same glyphs,
-    // baked at 24 px and always in project.json. It is what makes the language
-    // page -- the one place that has to show Chinese before the reader has
-    // chosen Chinese -- legible while the lazy fallback is still empty. Once
-    // the fallback has arrived it answers for every character; the 8x face is
-    // the quality the title and the menu get afterwards.
-    if (Cjk.runs.length() > 0) {
+    // Two faces of the same glyphs, baked at 24 px and at 104, sharing one cell
+    // space (cells 1..`Cjk.n` are the fallback, `Cjk.n` + 1 .. `Cjk.n` + `Ui.n`
+    // the interface one). Which one answers is a question of *size*: the face
+    // nearest above what was asked for is the one whose bitmap has the pixels.
+    // A 0.5 em call site -- six or seven stage pixels -- on the 104-pixel face
+    // is sixteen baked pixels a screen pixel, and every stroke of it lands in
+    // the same one or two rows, so it smears; the 24-pixel face at that size is
+    // three or four, and its rows still come apart. Above the interface bake the
+    // fallback has the detail, so a title gets it -- and before the lazy
+    // fallback has been read, the interface face is all there is.
+    if (Ui.n > 0 && _ptEm <= Ui.px) {
+        pteFind(Ui.chars, Ui.n, Cjk.n);
+        if (_ptC == 0 && Cjk.runs.length() > 0) {
+            pteFind(Cjk.chars, Cjk.n, 0);
+        }
+    } elif (Cjk.runs.length() > 0) {
         pteFind(Cjk.chars, Cjk.n, 0);
         if (_ptC == 0 && Ui.n > 0) {
             pteFind(Ui.chars, Ui.n, Cjk.n);
