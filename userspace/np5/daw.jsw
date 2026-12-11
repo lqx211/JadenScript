@@ -2044,7 +2044,18 @@ private void dawTrackRow(row) { // warp
         _dwS = join(_dwS, join(" ", join(_tr, Daw.rowN.get(row))));
     }
     pageWidth(_dwS, 0.5);
-    pageCut(_dwS2, _dwSide - 8 - Pte.w - 4 - (Daw.railW + 54), 0.55);
+    _dwMX = _dwSide - 8 - Pte.w - 4 - (Daw.railW + 54);
+    if (_dwMX < 34 && Daw.side >= 160) {
+        // Three things on one line and not enough room for all of them: the
+        // count is the first to go -- a name cut to one letter says less than
+        // the count does, and a Chinese "音量:75" leaves the patch readable
+        // where "音量:75 音符:270" left room for "S...".
+        tr("^Vol:", "音量:");
+        _dwS = join(_tr, join(Operators.round(Mix.vol.get(_dwCh)), ""));
+        pageWidth(_dwS, 0.5);
+        _dwMX = _dwSide - 8 - Pte.w - 4 - (Daw.railW + 54);
+    }
+    pageCut(_dwS2, _dwMX, 0.55);
     pageText(Pte.text, Daw.railW + 54, _dwY + 12, "#9fb2c4", 0.55);
     pageTextRight(_dwS, _dwSide - 8, _dwY + 13, "#8fa4b8", 0.5);
     // The clip: the span of ticks the channel plays over, *clipped to the
