@@ -592,6 +592,27 @@ class MidiReaderTests(unittest.TestCase):
 
 
 @unittest.skipUnless(_have_mido(), "mido is not installed")
+class TitleCaseTests(unittest.TestCase):
+    """A title's capitals, spelled out for a pen that cannot see case.
+
+    The engine's glyph lookup and every comparison Scratch has are case-blind,
+    so "TV" and "tv" are the same string to it, and a title baked straight from
+    a file came out in word-initial capitals -- "Tv". `mark_case` writes the
+    marker that says "this letter is a capital", which is the only way the case
+    survives the trip.
+    """
+
+    def test_every_capital_gets_a_marker(self) -> None:
+        from midi_to_fl2 import mark_case
+        self.assertEqual(mark_case("TV动画"), "|T|V动画")
+        self.assertEqual(mark_case("OneRepublic"), "|One|Republic")
+
+    def test_a_title_without_capitals_is_unchanged(self) -> None:
+        from midi_to_fl2 import mark_case
+        self.assertEqual(mark_case("若能化作星座"), "若能化作星座")
+        self.assertEqual(mark_case(""), "")
+
+
 class SongMetaTests(unittest.TestCase):
     """What the debug block shows about a file: its name, its size, its lyrics.
 

@@ -2025,63 +2025,68 @@ private void dawTrackRow(row) { // warp
     pageRule("#2b3a4a", Daw.railW + 18, _dwY + 12, Daw.railW + 25, _dwY + 12, 1);
     pageRule("#2b3a4a", Daw.railW + 18, _dwY + 5, Daw.railW + 18, _dwY + 12, 1);
     pageRule("#2b3a4a", Daw.railW + 25, _dwY + 5, Daw.railW + 25, _dwY + 12, 1);
-    pageText(join("Ch ", _dwCh), Daw.railW + 30, _dwY + 13, "#e6edf5", 0.85);
     dawPatch(_dwCh);
-    // The level and the count are right-aligned on the same line, so the name
-    // has to stop short of them: a Chinese "音量:75 音符:270" is wider than
-    // "VOL:75 NOTES:270", and a long patch name ran underneath it in both.
-    // The level is built first for its width only; it is drawn below, after
-    // the strip, once the name has been cut to what is left.
-    _dwS2 = _dwS;
+    // The name, then the level and the count against the right edge, then the
+    // activity light. Three things on one line in a column that is sometimes a
+    // hundred and forty pixels wide, so each one gives way in turn, and in this
+    // order:
+    //
+    //   1. the notes count -- "VOL:75 NOTES:270" over "Ch 1" says nothing, and
+    //      the count is in the event list;
+    //   2. the whole level text -- the fader *is* the level, and the name is the
+    //      one thing on the row that cannot be read off anything else. A name
+    //      cut to "Viol..." because a fader's number needed the pixels is the
+    //      wrong trade;
+    //   3. the name keeps its "Ch n" beside it when the level has gone, because
+    //      the gutter's number is the *row* and the two are not the same thing.
     if (Daw.rowH >= 32) {
         dawHeader(_dwCh);
     }
-    // The part's own level, and how many notes it has when the column is wide
-    // enough to hold both: `Vol` is CC7, the number the fader beside it is
-    // showing, so the strip reads as one control rather than as a bar with a
-    // number somewhere else. The notes count is the first thing to go -- a
-    // header that says "VOL:75 NOTES:270" over "Ch 1" says nothing at all.
-    tr("^Vol:", "音量:");
-    _dwS = join(_tr, join(Operators.round(Mix.vol.get(_dwCh)), ""));
-    if (Daw.side >= 160) {
-        tr("^Notes:", "音符:");
-        _dwS = join(_dwS, join(" ", join(_tr, Daw.rowN.get(row))));
-    }
-    // A short row has no strip under the name, so the pan and the pitch are
-    // written here instead of being shown by two knobs that are not drawn: to
-    // the left of the level, which is to say between it and the name.
-    if (Daw.rowH < 32) {
-        dawPitchText(_dwCh);
-        _dwS = join(Pte.text, join("  ", _dwS));
-        dawPanText(_dwCh);
-        _dwS = join(Pte.text, join("  ", _dwS));
-    }
-    // The activity light sits at the end of the row, and the level stops short
-    // of it: "…NOTES:270" and then a dot, both against the column's right edge.
+    // `#` is the data mode: word-initial capitals, the way a name is written --
+    // a patch name is the file's own word, not a sentence's.
+    _dwS2 = join("#", _dwS);
     _dwLED = _dwSide - 11;
-    pageWidth(_dwS, 0.5);
-    _dwMX = _dwLED - 4 - Pte.w - 4 - (Daw.railW + 54);
-    if (_dwMX < 34 && Daw.side >= 160) {
-        // Three things on one line and not enough room for all of them: the
-        // count is the first to go -- a name cut to one letter says less than
-        // the count does, and a Chinese "音量:75" leaves the patch readable
-        // where "音量:75 音符:270" left room for "S...".
+    if (Daw.rowH < 32) {
+        // No strip, so no fader and no knobs: the pan and the pitch are written
+        // here instead, and they take the level's place rather than its company
+        // -- "C +0.0" is what the two knobs would have shown.
+        dawPanText(_dwCh);
+        _dwS = Pte.text;
+        dawPitchText(_dwCh);
+        _dwS = join(_dwS, join(" ", Pte.text));
+    } else {
         tr("^Vol:", "音量:");
         _dwS = join(_tr, join(Operators.round(Mix.vol.get(_dwCh)), ""));
-        if (Daw.rowH < 32) {
-            dawPitchText(_dwCh);
-            _dwS = join(Pte.text, join("  ", _dwS));
-            dawPanText(_dwCh);
-            _dwS = join(Pte.text, join("  ", _dwS));
+        if (Daw.side >= 160) {
+            tr("^Notes:", "音符:");
+            _dwS = join(_dwS, join(" ", join(_tr, Daw.rowN.get(row))));
         }
+    }
+    pageWidth(_dwS, 0.5);
+    _dwMX = _dwLED - 4 - Pte.w - 4 - (Daw.railW + 54);
+    if (_dwMX < 62 && Daw.side >= 160 && Daw.rowH >= 32) {
+        tr("^Vol:", "音量:");
+        _dwS = join(_tr, join(Operators.round(Mix.vol.get(_dwCh)), ""));
         pageWidth(_dwS, 0.5);
         _dwMX = _dwLED - 4 - Pte.w - 4 - (Daw.railW + 54);
     }
-    if (_dwMX >= 12) {
+    if (_dwMX < 26) {
+        // Nothing fits beside a name this narrow -- a column of a hundred and
+        // forty pixels is a name and a dot, and the pan and the pitch are the
+        // tooltip's business.
+        _dwS = "";
+        _dwMX = _dwLED - 12 - (Daw.railW + 54);
+    }
+    if (_dwMX >= 26) {
+        pageText(join("Ch ", _dwCh), Daw.railW + 30, _dwY + 13, "#e6edf5", 0.85);
         pageCut(_dwS2, _dwMX, 0.85);
         pageText(Pte.text, Daw.railW + 54, _dwY + 12, "#9fb2c4", 0.85);
+        pageTextRight(_dwS, _dwLED - 4, _dwY + 13, "#8fa4b8", 0.5);
+    } else {
+        pageCut(join("Ch ", join(_dwCh, join("  ", _dwS2))),
+                _dwLED - 12 - (Daw.railW + 30), 0.85);
+        pageText(Pte.text, Daw.railW + 30, _dwY + 12, "#9fb2c4", 0.85);
     }
-    pageTextRight(_dwS, _dwLED - 4, _dwY + 13, "#8fa4b8", 0.5);
     // The light: grey until the file sends something on this channel, green for
     // a tenth of a second after it does. It is the one thing on the row that
     // says a part is *playing* rather than merely present.

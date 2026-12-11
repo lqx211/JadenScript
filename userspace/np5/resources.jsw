@@ -939,7 +939,13 @@ class reader {
         Load.cjkWanted = 0;
         _rI = 1;
         while (_rI <= Operators.length(Song.title)) {
-            if (Pte.chars.indexOf(Operators.letterOf(_rI, Song.title)) == 0) {
+            // The case markers are not characters of the title (`|T|V动画`).
+            _rCh = Operators.letterOf(_rI, Song.title);
+            _rK = 0;
+            if (_rCh == "|" || _rCh == "^" || _rCh == "#" || _rCh == "~") {
+                _rK = 1;
+            }
+            if (_rK == 0 && Pte.chars.indexOf(_rCh) == 0) {
                 Load.cjkWanted = 1;
                 _rI = Operators.length(Song.title);
             }

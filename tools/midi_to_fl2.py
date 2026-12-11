@@ -722,6 +722,17 @@ def read_song_meta(source, path: Path | None = None) -> dict:
     }
 
 
+def mark_case(text: str) -> str:
+    """A title with its capitals spelled out, as markers the pen can read.
+
+    The engine cannot see a letter's case: the glyph lookup and every comparison
+    Scratch has are case-blind, so "TV" and "tv" are the same string to it. `|`
+    is the marker that says "this one letter is a capital", so the converter --
+    the last place that still knows -- writes it in front of each capital.
+    """
+    return "".join("|" + ch if "A" <= ch <= "Z" else ch for ch in text)
+
+
 def lyric_lists(meta: dict) -> dict:
     """The two lists the HUD walks: a tick and the words that start at it."""
     lyrics = meta.get("lyrics") or []
@@ -802,7 +813,7 @@ def render_song(meta: dict, prefix: str = "") -> str:
     # runtime paste overwrites -- see `loader.jsw` -- and `Song.baked` is the
     # copy the built-in is put back to, because the hex in the project carries
     # no file name to recover.
-    title = json.dumps(str(meta.get("title", "")))
+    title = json.dumps(mark_case(str(meta.get("title", ""))))
     lines.append(f"public Song.title = {title};")
     lines.append(f"public Song.baked = {title};")
     lines.append(f"public Song.kb = {int(meta.get('kilobytes', 0))};")

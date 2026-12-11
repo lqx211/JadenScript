@@ -204,13 +204,14 @@ private void pteGlyph() { // warp
         // keeps its capitals.
         _ptCaps = 1;
     } elif (_ptCh == "#") {
-        // *Data* from here on: the song titles and the lyrics, which are a
-        // file's own words and no marker can be put inside them. So the case
-        // rules are switched off and each letter keeps the case it arrived in --
-        // the face has a cell for both, and a title that says "TV" is a title
-        // that means TV. (It used to impose word-initial capitals, which is what
-        // turned "TV动画" into "Tv动画" and "OneRepublic" into "Onerepublic".)
+        // *Data* from here on: the song titles and the lyrics, drawn in
+        // word-initial capitals. The case cannot be read off a letter -- the
+        // list lookup that finds a glyph is case-blind, and so is every
+        // comparison Scratch has -- so a title that means "TV" says `|T|V` and
+        // `|` below puts the capital back. What a file bakes is marked by the
+        // converter, which is the one place that can still see the case.
         _ptWord = 1;
+        _ptUp = 1;                 // ... and a word starts at the marker
     } elif (_ptCh == "|") {
         // One capital letter, and only that one. `^` is a *word* in capitals
         // (^MIDI, ^FPS); a proper noun in the middle of a sentence needs a
@@ -230,7 +231,7 @@ private void pteGlyph() { // warp
             if (_ptG >= 34 && _ptG <= 59) {
                 // A letter: cell 34 is "A", so any lowercase letter lands on its
                 // capital here and the glyph it wants is the cell 32 further on.
-                if (_ptLow == 1 || (_ptWord == 0 && _ptUp == 0 && _ptCaps == 0)) {
+                if (_ptLow == 1 || (_ptUp == 0 && _ptCaps == 0)) {
                     _ptG += 32;
                 }
                 _ptUp = 0;
