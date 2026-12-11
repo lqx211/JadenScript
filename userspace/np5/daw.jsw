@@ -2023,7 +2023,12 @@ private void dawTrackRow(row) { // warp
     pageRule("#2b3a4a", Daw.railW + 25, _dwY + 5, Daw.railW + 25, _dwY + 12, 1);
     pageText(join("Ch ", _dwCh), Daw.railW + 30, _dwY + 13, "#e6edf5", 0.85);
     dawPatch(_dwCh);
-    pageText(_dwS, Daw.railW + 54, _dwY + 12, "#9fb2c4", 0.55);
+    // The level and the count are right-aligned on the same line, so the name
+    // has to stop short of them: a Chinese "音量:75 音符:270" is wider than
+    // "VOL:75 NOTES:270", and a long patch name ran underneath it in both.
+    // The level is built first for its width only; it is drawn below, after
+    // the strip, once the name has been cut to what is left.
+    _dwS2 = _dwS;
     if (Daw.rowH >= 32) {
         dawHeader(_dwCh);
     }
@@ -2038,6 +2043,9 @@ private void dawTrackRow(row) { // warp
         tr("^Notes:", "音符:");
         _dwS = join(_dwS, join(" ", join(_tr, Daw.rowN.get(row))));
     }
+    pageWidth(_dwS, 0.5);
+    pageCut(_dwS2, _dwSide - 8 - Pte.w - 4 - (Daw.railW + 54), 0.55);
+    pageText(Pte.text, Daw.railW + 54, _dwY + 12, "#9fb2c4", 0.55);
     pageTextRight(_dwS, _dwSide - 8, _dwY + 13, "#8fa4b8", 0.5);
     // The clip: the span of ticks the channel plays over, *clipped to the
     // window*, so a part that starts before the left edge is a bar that runs off
