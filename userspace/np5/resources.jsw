@@ -969,6 +969,17 @@ class reader {
             }
         }
         progress();
+        // Every glyph the pages drew *while* this table was arriving was
+        // decoded from a run string that had not been read yet -- an empty
+        // one, which unpacks to no strokes -- and `Cjk.of` then says "decoded"
+        // so it would stay a blank glyph for the rest of the session. The home
+        // page keeps painting behind the loading screen, so that is every
+        // character on it. Forget the cache now that the table is whole: the
+        // next paint decodes them from the real runs.
+        Cjk.of.clear();
+        Cjk.len.clear();
+        Cjk.run.clear();
+        Cjk.end = 0;
         Load.cjkLoading = 0;
         Load.cjkLoaded = 1;
     }

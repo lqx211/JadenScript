@@ -78,6 +78,24 @@ class ResourceTests(unittest.TestCase):
             data += packed
         self.assertEqual(data[:len(self.stream)], self.stream)
 
+    def test_the_cjk_scan_forgets_glyphs_decoded_from_a_partial_table(self) -> None:
+        """A glyph decoded before its run string arrives must not stay blank.
+
+        The home page keeps painting behind the loading screen while the Chinese
+        fallback is being read. Each Chinese character is looked up and decoded
+        on the spot, and one whose run string has not been read yet unpacks to no
+        strokes -- while `Cjk.of` records the cell as decoded. That cell would
+        draw nothing for the rest of the session, which is exactly what happened:
+        every Chinese word on the menu came up blank. The scan has to clear the
+        cache after the last run, not only before the first.
+        """
+        jsw = (np5_resources.NP5 / "resources.jsw").read_text(encoding="utf-8")
+        body = jsw[jsw.index("public void resCjk()"):]
+        body = body[:body.index("Load.cjkLoaded = 1")]
+        self.assertGreater(body.rindex("Cjk.of.clear();"),
+                           body.rindex("addText(_rTarget, _rS);"),
+                           "resCjk clears the decode cache only before the read")
+
 
 if __name__ == "__main__":
     unittest.main()
