@@ -434,6 +434,10 @@ public Mix.vol = [];
 // little every frame, which is what makes a meter read as a meter.
 public Mix.lvl = [];
 public Mix.lvlD = [];
+// When each channel last *received* an event from the file -- any channel event
+// but a note-off -- as a `Sensing.timer()` stamp. The arrange window's activity
+// light is a tenth of a second after the last stamp, so this is the dot's clock.
+public Mix.evt = [];
 public Mix.pan = [];
 // Which controls the *reader* has taken off the file, one bit a knob: 1 pan,
 // 2 pitch, 4 volume. A locked control ignores the song's controllers and the
@@ -652,7 +656,8 @@ public Daw.mDb0 = 0;               // its dB when that drag began
 public Daw.mX0 = 0;                // ... and where the pointer was
 public Daw.knob0 = 0;              // ... and the trim it started from
 public Daw.zx = 1;                 // horizontal zoom, 1..16
-public Daw.zy = 3;                 // vertical zoom, 1..8 (a track's height)
+public Daw.zy = 3;                 // vertical zoom, 1..16 (a track's height,
+                                   // 26 pixels at 1 and six more a step)
 public Daw.side = 196;             // the header column's edge, published for the
                                    // playhead sprite, which draws on its own layer
 public Daw.bar = 66;               // the transport, plus the toolbar under it

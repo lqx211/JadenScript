@@ -1357,8 +1357,9 @@ class PlayerTests(unittest.TestCase):
         An arrange window is read at two extremes: the whole song at once, every
         part a thread -- and one part, big enough to see the shape of a phrase in
         it. A range that stops at five steps of five pixels is neither, so `zy`
-        runs to eight and a row is `12 + 14 (zy - 1)` high: a hundred and ten
-        pixels, one track, and the pane scrolls to the rest.
+        runs to sixteen and a row is `26 + 6 (zy - 1)` high: twenty-six pixels
+        at the bottom, where a row is a name and a level, and a hundred and ten
+        at fifteen, one track and the pane scrolls to the rest.
         """
         events = [dict(note_on(60 + i % 5, chan=i % 3), tick=i * 4, len=3) for i in range(30)]
         events += [dict(note_off(60 + i % 5, chan=i % 3), tick=i * 4 + 3) for i in range(30)]
@@ -1369,9 +1370,12 @@ class PlayerTests(unittest.TestCase):
                              "--var", "Daw.on=1", "--var", "Set.view=2", *args,
                              "--vars", "Daw.rowH,Daw.fit,Daw.viewSpan,Daw.zy,Daw.zx")["vars"]
 
-        tall = run("--var", "Daw.zy=8")
-        self.assertEqual(tall["Daw.rowH"], 110, f"eight steps is a tall track: {tall}")
+        small = run("--var", "Daw.zy=1")
+        self.assertEqual(small["Daw.rowH"], 26, f"the floor is 26 pixels: {small}")
+        tall = run("--var", "Daw.zy=15")
+        self.assertEqual(tall["Daw.rowH"], 110, f"fifteen steps is a tall track: {tall}")
         self.assertEqual(tall["Daw.fit"], 2, f"and two of them fill the pane: {tall}")
+        self.assertEqual(tall["Daw.zy"], 15, tall)
 
         wide = run("--var", "Daw.zx=16")
         self.assertAlmostEqual(wide["Daw.viewSpan"], 128, delta=2,
@@ -1447,7 +1451,8 @@ class PlayerTests(unittest.TestCase):
                         "--var", "Daw.on=1", "--var", "Set.view=2",
                         "--vars", "Mix.vol[1..3],Mix.pan[1..3],Daw.rowH")["vars"]
         self.assertEqual(len(got["Mix.vol[1..3]"]), 3, f"a volume per channel: {got}")
-        self.assertIn(got["Daw.rowH"], [12, 26, 40, 54, 68, 82, 96, 110],
+        self.assertIn(got["Daw.rowH"], [26, 32, 38, 44, 50, 56, 62, 68, 74, 80,
+                                        86, 92, 98, 104, 110, 116],
                       f"and a track tall enough for the strip: {got}")
 
     def test_a_track_pitch_knob_is_a_vertical_drag(self) -> None:

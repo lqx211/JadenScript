@@ -544,6 +544,16 @@ class core {
     // the same note again, so it is not counted at all.
     private void playRow() {
         _kind = Player.EvKind.get(Player.cursor) + 0;
+        // The track header's activity light: anything the file *sent* on a
+        // channel -- a note on, a controller, a program change, a bend -- stamps
+        // the channel, and the header draws it lit for a tenth of a second. A
+        // note-off is the release of something already lit, so it does not.
+        if (_kind < 8 && _kind != 1) {
+            _led = Player.EvChan.get(Player.cursor) + 1;
+            if (_led >= 1 && _led <= 16) {
+                Mix.evt.set(_led, Sensing.timer());
+            }
+        }
         if (_kind != 0) {
             dispatch(Player.cursor);
             return;
@@ -703,10 +713,12 @@ class core {
         Mix.pitch.clear();
         Mix.lvl.clear();
         Mix.lvlD.clear();
+        Mix.evt.clear();
         Daw.evCh = 0;
         repeat (16) {
             Mix.lvl.add(0);
             Mix.lvlD.add(0);
+            Mix.evt.add(-999);
             Mix.bend.add(0);
             Mix.vol.add(100);
             Mix.pan.add(0);

@@ -1685,7 +1685,11 @@ private void dawView() { // warp
     }
     // Vertical: a track's height from `zy`, then how many of them fit and which
     // one the pane starts at.
-    Daw.rowH = 12 + (Daw.zy - 1) * 14;
+    // A track is 26 pixels at the smallest zoom -- the least that holds the
+    // name, the level and a strip's worth of channels -- and grows six pixels a
+    // step over sixteen steps. It was 12 + 14 a step over eight, which jumped a
+    // whole control row at a time and left nothing to aim at in between.
+    Daw.rowH = 26 + (Daw.zy - 1) * 6;
     Daw.fit = Operators.math("floor", (Screen.h - 30 - (_dwBar + 24)) / Daw.rowH);
     if (Daw.fit < 1) {
         Daw.fit = 1;
@@ -1715,7 +1719,7 @@ private void dawZoomFrac(which) { // warp
     }
     _dwV = Operators.round(_dwFr * 15) + 1;
     if (which == 2) {
-        _dwV = Operators.round(_dwFr * 7) + 1;
+        _dwV = Operators.round(_dwFr * 15) + 1;
     }
 }
 
@@ -1746,8 +1750,8 @@ private void dawZoomY(v) { // warp
     if (_dwV < 1) {
         _dwV = 1;
     }
-    if (_dwV > 8) {
-        _dwV = 8;
+    if (_dwV > 16) {
+        _dwV = 16;
     }
     if (_dwV == Daw.zy) {
         return;
@@ -1916,7 +1920,7 @@ private void dawZoomDraw() { // warp
     dawAxis(1, Daw.zX0 - 12, Daw.zY0);
     dawAxis(0, Daw.zX0 - 12, Daw.zY1);
     dawZoomBar(Daw.zY0, (Daw.zx - 1) / 15, "#4da3ff");
-    dawZoomBar(Daw.zY1, (Daw.zy - 1) / 7, "#7ee0a1");
+    dawZoomBar(Daw.zY1, (Daw.zy - 1) / 15, "#7ee0a1");
 }
 
 // The double arrow on a pill: up/down for the track height, left/right for the
@@ -1966,7 +1970,7 @@ private void dawZoomTip() { // warp
         _dwT0 = Daw.zY0;
         _dwS = join(Operators.round(Song.ticks / Daw.zx / 64 * 10) / 10, " ^bars");
     } else {
-        _dwKn = Daw.zX0 + (Daw.zX1 - Daw.zX0) * (Daw.zy - 1) / 7;
+        _dwKn = Daw.zX0 + (Daw.zX1 - Daw.zX0) * (Daw.zy - 1) / 15;
         _dwT0 = Daw.zY1;
         _dwS = join(Daw.rowH, " ^px");
     }
@@ -2043,8 +2047,20 @@ private void dawTrackRow(row) { // warp
         tr("^Notes:", "音符:");
         _dwS = join(_dwS, join(" ", join(_tr, Daw.rowN.get(row))));
     }
+    // A short row has no strip under the name, so the pan and the pitch are
+    // written here instead of being shown by two knobs that are not drawn: to
+    // the left of the level, which is to say between it and the name.
+    if (Daw.rowH < 32) {
+        dawPitchText(_dwCh);
+        _dwS = join(Pte.text, join("  ", _dwS));
+        dawPanText(_dwCh);
+        _dwS = join(Pte.text, join("  ", _dwS));
+    }
+    // The activity light sits at the end of the row, and the level stops short
+    // of it: "…NOTES:270" and then a dot, both against the column's right edge.
+    _dwLED = _dwSide - 11;
     pageWidth(_dwS, 0.5);
-    _dwMX = _dwSide - 8 - Pte.w - 4 - (Daw.railW + 54);
+    _dwMX = _dwLED - 4 - Pte.w - 4 - (Daw.railW + 54);
     if (_dwMX < 34 && Daw.side >= 160) {
         // Three things on one line and not enough room for all of them: the
         // count is the first to go -- a name cut to one letter says less than
@@ -2052,12 +2068,28 @@ private void dawTrackRow(row) { // warp
         // where "音量:75 音符:270" left room for "S...".
         tr("^Vol:", "音量:");
         _dwS = join(_tr, join(Operators.round(Mix.vol.get(_dwCh)), ""));
+        if (Daw.rowH < 32) {
+            dawPitchText(_dwCh);
+            _dwS = join(Pte.text, join("  ", _dwS));
+            dawPanText(_dwCh);
+            _dwS = join(Pte.text, join("  ", _dwS));
+        }
         pageWidth(_dwS, 0.5);
-        _dwMX = _dwSide - 8 - Pte.w - 4 - (Daw.railW + 54);
+        _dwMX = _dwLED - 4 - Pte.w - 4 - (Daw.railW + 54);
     }
-    pageCut(_dwS2, _dwMX, 0.55);
-    pageText(Pte.text, Daw.railW + 54, _dwY + 12, "#9fb2c4", 0.55);
-    pageTextRight(_dwS, _dwSide - 8, _dwY + 13, "#8fa4b8", 0.5);
+    if (_dwMX >= 12) {
+        pageCut(_dwS2, _dwMX, 0.85);
+        pageText(Pte.text, Daw.railW + 54, _dwY + 12, "#9fb2c4", 0.85);
+    }
+    pageTextRight(_dwS, _dwLED - 4, _dwY + 13, "#8fa4b8", 0.5);
+    // The light: grey until the file sends something on this channel, green for
+    // a tenth of a second after it does. It is the one thing on the row that
+    // says a part is *playing* rather than merely present.
+    _dwInk = "#3d4956";
+    if (Sensing.timer() - Mix.evt.get(_dwCh) < 0.1) {
+        _dwInk = "#4ade80";
+    }
+    dawDot(_dwLED, _dwY + 12, _dwInk, 4.2);
     // The clip: the span of ticks the channel plays over, *clipped to the
     // window*, so a part that starts before the left edge is a bar that runs off
     // it rather than a picture of the whole song squeezed into the pane.
@@ -2140,6 +2172,36 @@ private void dawTrackRow(row) { // warp
 // last, in the tone list's own words. The ninth channel is a drum channel and
 // reads from the kit list instead -- the same program number there is a *set*,
 // not a patch, which is why the two tables are two tables.
+// The channel's pan, as the short row writes it, into `Pte.text`: "C" at the
+// centre, "L30" / "R30" either side. A number with a sign is a number nobody
+// reads at half an em, and pan is a *side*, which is the one thing a letter can
+// say and a sign cannot.
+private void dawPanText(ch) { // warp
+    _dwV = Operators.round(Mix.pan.get(ch));
+    if (_dwV == 0) {
+        Pte.text = "C";
+    } elif (_dwV < 0) {
+        Pte.text = join("L", join(abs(_dwV), ""));
+    } else {
+        Pte.text = join("R", join(_dwV, ""));
+    }
+}
+
+// The channel's pitch, in semitones with one decimal -- the same number the
+// settings page shows, and the bend the file sends is folded in, so a song that
+// bends a part moves this.
+private void dawPitchText(ch) { // warp
+    _dwV = (Mix.pitch.get(ch) + Mix.bend.get(ch) * 409.6) / 4096;
+    _dwV = Operators.round(_dwV * 10) / 10;
+    _dwS = join(abs(_dwV), "");
+    if (_dwV >= 0) {
+        _dwS = join("+", _dwS);
+    } else {
+        _dwS = join("-", _dwS);
+    }
+    Pte.text = _dwS;
+}
+
 private void dawPatch(ch) { // warp
     _dwP = Mix.prog.get(ch) + 0;
     if (_dwP < 0) {
@@ -2954,6 +3016,18 @@ private void dawSig() { // warp
     _dwI = 1;
     while (_dwI <= 16) {
         _dwS4 = join(_dwS4, join(Operators.round(Mix.lvlD.get(_dwI)), " "));
+        _dwI += 1;
+    }
+    // The activity lights, so one that goes out is repainted: a paused song has
+    // no meters moving, and a green dot that stayed green would say the file was
+    // still sending.
+    _dwI = 1;
+    while (_dwI <= 16) {
+        if (_dwNow2 - Mix.evt.get(_dwI) < 0.1) {
+            _dwS4 = join(_dwS4, "1");
+        } else {
+            _dwS4 = join(_dwS4, "0");
+        }
         _dwI += 1;
     }
     _dwS4 = join(_dwS4, join(Daw.evCh, "|"));
