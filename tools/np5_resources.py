@@ -328,13 +328,14 @@ class resource {{
         }} else {{
             Load.resources = 2;
         }}
-        // The Chinese fallback is last in the stream and is only walked when
-        // the reader has chosen Chinese. The watch is what makes that one
-        // decision, on the green flag or on the language page, the only trigger.
+        // The Chinese fallback is last in the stream and is walked when the
+        // reader has chosen Chinese *or* the loaded song's title needs it (see
+        // `Load.cjkWanted` at the end of `resScan`). The watch is what makes
+        // those two decisions, plus the language page, the only trigger.
         _cjkon = 0;
         while (1) {{
-            if (Set.lang == 1 && Load.cjkLoaded == 0 && Load.cjkLoading == 0
-                && Load.resLoaded == 1) {{
+            if ((Set.lang == 1 || Load.cjkWanted == 1) && Load.cjkLoaded == 0
+                && Load.cjkLoading == 0 && Load.resLoaded == 1) {{
                 Load.cjkLoading = 1;
                 Control.broadcast("resCjk");
             }}
@@ -518,6 +519,20 @@ class reader {{
             _rTab += 1;
         }}
         Load.resources = 1;
+        // A Chinese *title* needs the fallback face even when the interface is
+        // English: the title is data, and the interface's own glyphs do not
+        // cover it -- it drew as a row of the boxes that mean "no glyph". The
+        // scan is one pass over the title, once, against a face that takes
+        // twenty seconds to read.
+        Load.cjkWanted = 0;
+        _rI = 1;
+        while (_rI <= Operators.length(Song.title)) {{
+            if (Pte.chars.indexOf(Operators.letterOf(_rI, Song.title)) == 0) {{
+                Load.cjkWanted = 1;
+                _rI = Operators.length(Song.title);
+            }}
+            _rI += 1;
+        }}
     }}
 
     metadata resCjk pos 0,0;

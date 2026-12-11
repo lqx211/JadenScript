@@ -204,11 +204,12 @@ private void pteGlyph() { // warp
         // keeps its capitals.
         _ptCaps = 1;
     } elif (_ptCh == "#") {
-        // Word-initial capitals from here on: the mode the song titles and the
-        // lyrics are drawn in. They are *data* -- a file's own name -- and no
-        // marker can be put inside them, because the player never sees the
-        // letters it is given. So the rule that a word starts with a capital,
-        // which the strings no longer use, is switched back on for them.
+        // *Data* from here on: the song titles and the lyrics, which are a
+        // file's own words and no marker can be put inside them. So the case
+        // rules are switched off and each letter keeps the case it arrived in --
+        // the face has a cell for both, and a title that says "TV" is a title
+        // that means TV. (It used to impose word-initial capitals, which is what
+        // turned "TV动画" into "Tv动画" and "OneRepublic" into "Onerepublic".)
         _ptWord = 1;
     } elif (_ptCh == "|") {
         // One capital letter, and only that one. `^` is a *word* in capitals
@@ -229,7 +230,7 @@ private void pteGlyph() { // warp
             if (_ptG >= 34 && _ptG <= 59) {
                 // A letter: cell 34 is "A", so any lowercase letter lands on its
                 // capital here and the glyph it wants is the cell 32 further on.
-                if (_ptLow == 1 || (_ptUp == 0 && _ptCaps == 0)) {
+                if (_ptLow == 1 || (_ptWord == 0 && _ptUp == 0 && _ptCaps == 0)) {
                     _ptG += 32;
                 }
                 _ptUp = 0;

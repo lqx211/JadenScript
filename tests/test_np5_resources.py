@@ -78,6 +78,25 @@ class ResourceTests(unittest.TestCase):
             data += packed
         self.assertEqual(data[:len(self.stream)], self.stream)
 
+    def test_a_chinese_title_loads_the_fallback_even_in_english(self) -> None:
+        """A title is data, and the interface's own 324 glyphs do not cover it.
+
+        The fallback is read only when it is needed -- the reader chose Chinese,
+        or the song's title has a character the Latin face has none of. Without
+        that second reason the example song's Chinese title drew as a row of the
+        boxes that mean "no glyph" on an English menu, which is what the boxes
+        were there for and not what a title is.
+        """
+        jsw = (np5_resources.NP5 / "resources.jsw").read_text(encoding="utf-8")
+        self.assertIn("Load.cjkWanted = 1", jsw, "the title scan sets the flag")
+        self.assertIn("Set.lang == 1 || Load.cjkWanted == 1", jsw,
+                      "and the watch reads it beside the language")
+        # The scan is at the end of the song read, not before it: `Pte.chars` is
+        # in project.json, but `Song.title` is only the loaded song's once the
+        # loader has run.
+        self.assertLess(jsw.index("Load.resources = 1;"), jsw.index("Load.cjkWanted = 0;"),
+                        "the title is scanned after the song is in")
+
     def test_the_cjk_scan_forgets_glyphs_decoded_from_a_partial_table(self) -> None:
         """A glyph decoded before its run string arrives must not stay blank.
 
