@@ -17,7 +17,7 @@
 //      and a black MIDI has hundreds of thousands of them: there is no window
 //      that shows a hundred thousand notes, and the player is already thinning
 //      the sound to survive. The mode would be a grey rectangle.
-//   2. Too many notes (over 20,000) is refused for the same reason, at the
+//   2. Too many notes (over 40,000) is refused for the same reason, at the
 //      scale of an ordinary heavy file rather than a black MIDI.
 //   3. A stage smaller than 640 x 480 is refused: the page is laid out in design
 //      pixels (one stage pixel each), so a DAW on 480 x 360 is a piano roll with
@@ -42,7 +42,7 @@ private void dawAsk() { // warp
     Daw.reason = 0;
     if (Player.black == 1) {
         Daw.reason = 1;
-    } elif (Song.notes > 20000) {
+    } elif (Song.notes > 40000) {
         Daw.reason = 2;
     } elif (Screen.w < 640 || Screen.h < 480) {
         Daw.reason = 3;
@@ -341,7 +341,7 @@ private void dawDraw() { // warp
         dawLine(join(_dwS, _tr), 0, "#9fb2c4", 0.95);
         tr("DAW mode draws the notes themselves; the limit is", "DAW 模式要逐颗画出音符，上限是");
         dawLine(_tr, 1, "#9fb2c4", 0.95);
-        tr("20000. The roll and the player still work.", "20000。钢琴卷与播放器仍然可用。");
+        tr("40000. The roll and the player still work.", "40000。钢琴卷与播放器仍然可用。");
         dawLine(_tr, 2, "#6c7d90", 0.95);
     } elif (Daw.reason == 3) {
         tr("This stage is", "这个舞台是");
@@ -3585,6 +3585,8 @@ private void dawKeys() { // warp
         _dwK = "p";
     } elif (Sensing.keyPressed("q")) {
         _dwK = "q";
+    } elif (Sensing.keyPressed("space")) {
+        _dwK = " ";
     } elif (Sensing.keyPressed("escape")) {
         _dwK = "esc";
     }
@@ -3607,6 +3609,19 @@ private void dawKeys() { // warp
         Daw.menu = 0;
         Daw.menuRow = 0;
         Piano.drawn = -1;
+        return;
+    }
+    if (_dwK == " ") {
+        // The keys card's "hold or release": while the song is moving it pauses
+        // it, and once the last note has gone it asks for another pass. The
+        // arrange window stays at the end of a song, so this is the way back in
+        // without leaving the mode -- `Tick.replay` is answered by the clock,
+        // which is the only thing that can restart a song.
+        if (Tick.active == 1) {
+            dawPause();
+        } else {
+            Tick.replay = 1;
+        }
         return;
     }
     if (_dwK == "q") {

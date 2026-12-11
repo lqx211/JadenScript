@@ -62,6 +62,11 @@ public Tick.seekTo = 0;
 // from the keyboard -- Q would end the pass and the repeat would start it again,
 // which is exactly what a stop must never do.
 public Tick.quit = 0;
+// Set by Space in the arrange window once the song has ended: the DAW stays on
+// screen at the end of a song, and this is the reader asking for another pass.
+// The clock's loop is what acts on it (`prepare`, so a second pass starts with
+// the mixer reset), because the restart is not something a key handler can do.
+public Tick.replay = 0;
 public Tick.wait = 4;
 public Tick.rest = 0.0625;   // beats per tick
 // The clock's catch-up: a tick shorter than a frame cannot be paced by a
@@ -608,7 +613,7 @@ public Daw.mL = [];                // ... its length, in ticks
 public Daw.mK = [];                // ... its key
 public Daw.mC = [];                // ... and its channel
 public Daw.mkN = 0;                // how many are in those lists
-public Daw.mkMax = 20000;          // the DAW's own note limit, so every note of
+public Daw.mkMax = 40000;          // the DAW's own note limit, so every note of
                                    // an accepted song is a mark -- the clip is
                                    // the notes, not a sample of them
 public Daw.mkAt = -1;              // the view they were taken for

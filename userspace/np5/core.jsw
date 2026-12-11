@@ -621,6 +621,7 @@ class core {
         Tick.active = 1;
         Tick.paused = 0;             // a new song starts moving: a pause from the last one is not carried over
         Tick.quit = 0;               // and a stop belonged to the song it stopped
+        Tick.replay = 0;             // a replay request is answered by the start, not carried into it
         Tick.gen += 1;
         Mix.synced = Mix.epoch;
         Tick.wait = 4;
@@ -749,14 +750,22 @@ class core {
         // what reads whatever that left in the lists -- so a file pasted at the
         // menu is the file that plays.
         while (1) {
-            // The flag is set *here*, not only by the hook it calls: a broadcast
-            // is queued, so `homeShow` runs a frame or more later and the wait
-            // below would test a menu that had not opened yet -- and go straight
-            // on to play the song, with the menu arriving over the top of it.
-            Home.open = 1;
-            Control.broadcast("Home.show");
-            while (Home.open == 1) {
-                Control.wait(0);
+            // The menu is skipped while the arrange window owns the screen: a
+            // song that has just ended there is followed by the same picture
+            // (the end of a song is a place to stay, not a place to leave), and
+            // the wait below is what leaves it -- V, or the Space that asks for
+            // another pass.
+            if (Daw.on == 0) {
+                // The flag is set *here*, not only by the hook it calls: a
+                // broadcast is queued, so `homeShow` runs a frame or more later
+                // and the wait below would test a menu that had not opened yet
+                // -- and go straight on to play the song, with the menu arriving
+                // over the top of it.
+                Home.open = 1;
+                Control.broadcast("Home.show");
+                while (Home.open == 1) {
+                    Control.wait(0);
+                }
             }
             prepare();
             // The clock.
@@ -885,6 +894,17 @@ class core {
                     prepare();
                 }
             }
+            // ... and then the arrange window, which is a still picture of the
+            // whole song: the last note going by does not end the screen, and a
+            // reader is often still looking at it. Wait there -- the DAW's own
+            // keys keep running every frame -- until the reader leaves (V, which
+            // drops `Daw.on` and lets the menu open above) or asks for another
+            // pass (Space, through `Tick.replay`). A quit outranks both: Q has
+            // already said where the reader wants to be.
+            while (Daw.on == 1 && Tick.quit == 0 && Tick.replay == 0) {
+                Control.wait(0);
+            }
+            Tick.replay = 0;
             // `break` *is* right here: leaving the green-flag loop is what this
             // knob asks for, and there is no loop after it to come back to.
             if (Player.repeat == 0) {

@@ -642,7 +642,7 @@ class PlayerTests(unittest.TestCase):
         """DAW mode is a request, and the request has three gates and a warning.
 
         A black MIDI is refused (there is no window that shows a hundred thousand
-        notes), a song over 20,000 notes is refused for the same reason, and a
+        notes), a song over 40,000 notes is refused for the same reason, and a
         stage under 640 x 480 is refused because the page is laid out in stage
         pixels and the tracks would not fit. Only then does the warning appear --
         and only *its* Yes opens the mode: a refusal's OK closes the dialog, it
@@ -670,13 +670,17 @@ class PlayerTests(unittest.TestCase):
 
         # The three refusals, each with its own reason.
         for reason, extra in ((1, ("--var", "Player.black=1")),
-                              (2, ("--var", "Song.notes=25000")),
+                              (2, ("--var", "Song.notes=45000")),
                               (3, ())):
             stage = "480x360" if reason == 3 else "960x720"
             got = run("--keys", "v,v", *extra, stage=stage)
             self.assertEqual((got["Daw.open"], got["Daw.reason"]), (2, reason),
                              f"refusal {reason}: {got}")
             self.assertEqual(got["Daw.on"], 0, got)
+
+        # 30,000 notes is inside the limit: it gets the warning, not a refusal.
+        big = run("--keys", "v,v", "--var", "Song.notes=30000")
+        self.assertEqual((big["Daw.open"], big["Daw.reason"]), (1, 0), big)
 
         # A refusal's OK closes it and nothing more.
         closed = run("--keys", "v,v,Enter", "--var", "Player.black=1")
@@ -710,6 +714,42 @@ class PlayerTests(unittest.TestCase):
                          f"and the DAW paints none of it: {daw}")
         self.assertGreater(daw["Tick.tick"], 20,
                            f"... while the song keeps playing: {daw}")
+
+    def test_the_arrange_window_stays_when_the_song_ends(self) -> None:
+        """The end of a song is not the end of the screen.
+
+        The menu used to reopen the moment the clock stopped, which threw the
+        arrange window away while the reader was still reading it -- and it is
+        the one screen in the player that is a still picture of the whole song,
+        read long after the last note. It stays up now, and Space (the key the
+        keys card already calls "hold or release") asks for another pass, which
+        is a `prepare` -- `Tick.gen` is the count of starts, so a second one is
+        proof the song really began again rather than the clock being nudged.
+        """
+        events = [dict(note_on(60), tick=0, len=8), dict(note_off(60), tick=8)]
+        # A very fast song: the clock runs to the end bar (one bar, 64 ticks)
+        # inside the probe's first quarter second, so the Space below lands
+        # *after* the song and not on a pause.
+        project = self._project("dawstay", events, ticks=64, tempo=2400)
+
+        def run(*args: str) -> dict:
+            return self._run(project, 3, 30, "--json", "--stage", "960x720",
+                             "--var", "Daw.on=1", "--var", "Set.view=2", *args,
+                             "--vars", "Daw.on,Home.open,Set.view,Tick.active,"
+                                       "Tick.tick,Tick.gen")["vars"]
+
+        ended = run()
+        self.assertEqual((ended["Daw.on"], ended["Set.view"]), (1, 2),
+                         f"still in the arrange window: {ended}")
+        self.assertEqual(ended["Home.open"], 0,
+                         f"and the menu has not come back over it: {ended}")
+        self.assertEqual(ended["Tick.active"], 0, f"with the song over: {ended}")
+        self.assertGreaterEqual(ended["Tick.tick"], 64, ended)
+
+        again = run("--repeat", "--keys", "Space", "--keyat", "1500")
+        self.assertGreaterEqual(again["Tick.gen"], 2,
+                                f"Space started the song again: {again}")
+        self.assertEqual((again["Daw.on"], again["Home.open"]), (1, 0), again)
 
     def test_a_chinese_title_is_drawn_from_the_second_face(self) -> None:
         """A MIDI title can be Chinese, and the pen face is a Latin one.

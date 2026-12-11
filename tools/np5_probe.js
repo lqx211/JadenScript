@@ -88,6 +88,9 @@ function main () {
     // Two green flags in a row: run, press stop, run again. A project whose
     // repaint gate keeps a value across runs draws nothing the second time.
     const twice = process.argv.includes("--twice");
+    // `--repeat`: leave `Player.repeat` at 1, so a test can see a second pass
+    // of the song (the arrange window's Space replay is exactly that).
+    const keepRepeat = process.argv.includes("--repeat");
     // Every pitch, pan and volume a voice is given, per sounding note. A bend
     // or a fader has to reach the note that is already playing, and there is no
     // audio to hear that with, so the numbers the voice sends to the engine are
@@ -138,6 +141,11 @@ function main () {
     // schedule -- the parse and its four paced steps take a second on their own.
     const gapAt = process.argv.indexOf("--keygap");
     const keyGap = gapAt > 0 ? Number(process.argv[gapAt + 1]) : 250;
+    // `--keyat 1500`: when the first tap lands, in milliseconds. A page whose
+    // last note is not the last screen has to be *after* the song has ended,
+    // and a quarter second into the run is still the first bar.
+    const atArg = process.argv.indexOf("--keyat");
+    const keyAt = atArg > 0 ? Number(process.argv[atArg + 1]) : 400;
     // `--keyhold MS`: how long each tap is held. 120 ms is two frames at 30 fps,
     // which is all a normal run needs -- but `--art` replays every stroke and a
     // step can take longer than that, so a press can fall *between* two steps and
@@ -1059,7 +1067,7 @@ function main () {
                                      canvasWidth: W, canvasHeight: H });
                     dragDone = 3;
                 }
-                if (nextKey < keys.length && elapsed >= 400 + nextKey * keyGap) {
+                if (nextKey < keys.length && elapsed >= keyAt + nextKey * keyGap) {
                     // `Shift+K`: the modifiers go down before the key and come up
                     // after it, because a chord is the only way to reach the
                     // transport's "eight bars" -- one key at a time cannot say
@@ -1095,11 +1103,13 @@ function main () {
                 vm.runtime._step();
                 steps += 1;
                 if (scanMid && String(stageValue(scanDoneVar) || "") === scanDoneValue) break;
-                if (!keepMenu && steps === 2) {
+                if (!keepMenu && !keepRepeat && steps === 2) {
                     // One pass of the song, so a test that counts notes or waits
                     // for the last bar sees the song it built and not a loop of
                     // it: with the menu held down, core would take the end of
-                    // the song as "ask again" and start over.
+                    // the song as "ask again" and start over. `--repeat` is for
+                    // the tests that *want* the second pass -- the arrange
+                    // window's replay is a `prepare`, and `Tick.gen` counts it.
                     setStageValue("Player.repeat", 0);
                 }
                 if (!keepMenu && Number(stageValue("Home.open") || 0) === 1) {
